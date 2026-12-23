@@ -1,4 +1,4 @@
-module github.com/hullarb/ssheasy/proxy
+module easyssh/proxy
 
 go 1.15
 

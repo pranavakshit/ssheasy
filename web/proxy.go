@@ -108,7 +108,7 @@ func forward(this js.Value, args []js.Value) interface{} {
 		req := args[0]
 		cb := args[1]
 		id := req.Get("id").String()
-		ssheasyHost := req.Get("ssheasyHost").String()
+		easysshHost := req.Get("easysshHost").String()
 		sshClientID := req.Get("sshClientID").String()
 		m := req.Get("method").String()
 		u := req.Get("url").String()
@@ -129,7 +129,7 @@ func forward(this js.Value, args []js.Value) interface{} {
 		if strings.Contains(pu.Path, "//") {
 			pu.Path = strings.ReplaceAll(pu.Path, "//", "/")
 		}
-		if !explicitURL && pu.Host == ssheasyHost {
+		if !explicitURL && pu.Host == easysshHost {
 
 			host := req.Get("host").String()
 			if host != "" {

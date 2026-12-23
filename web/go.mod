@@ -1,4 +1,4 @@
-module github.com/hullarb/ssheasy/web
+module easyssh/web
 
 go 1.23
 
