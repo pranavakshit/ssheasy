@@ -1,4 +1,4 @@
-namespace SSHEasyApp.Terminal;
+namespace EasySSH.Terminal;
 
 /// <summary>
 /// ANSI/VT100 escape sequence parser. Processes raw byte streams from the SSH shell

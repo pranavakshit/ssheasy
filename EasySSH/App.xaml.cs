@@ -1,6 +1,6 @@
 using System.Windows;
 
-namespace SSHEasyApp
+namespace EasySSH
 {
     public partial class App : Application
     {

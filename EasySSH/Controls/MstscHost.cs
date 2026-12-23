@@ -6,7 +6,7 @@ using System.Windows.Interop;
 using System.Windows;
 using System.IO;
 
-namespace SSHEasyApp.Controls
+namespace EasySSH.Controls
 {
     public class MstscHost : HwndHost
     {

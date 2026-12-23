@@ -1,4 +1,4 @@
-<Window x:Class="SSHEasyApp.Dialogs.ProfileDialog"
+<Window x:Class="EasySSH.Dialogs.ProfileDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Connection Profile"

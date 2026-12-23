@@ -2,17 +2,21 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using SSHEasyApp.Models;
+using EasySSH.Models;
 
-namespace SSHEasyApp.Services;
+namespace EasySSH.Services;
 
 /// <summary>
-/// Persists connection profiles to %APPDATA%\SSHEasyApp\profiles.json.
+/// Persists connection profiles to %APPDATA%\EasySSH\profiles.json.
 /// Passwords and passphrases are encrypted with Windows DPAPI before storage.
 /// </summary>
 public class ProfileStore
 {
     private static readonly string AppDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "EasySSH");
+
+    private static readonly string LegacyAppDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "SSHEasyApp");
 
@@ -31,6 +35,13 @@ public class ProfileStore
     public void Load()
     {
         Directory.CreateDirectory(AppDir);
+
+        // One-time migration from legacy SSHEasyApp folder
+        var legacyProfiles = Path.Combine(LegacyAppDir, "profiles.json");
+        if (!File.Exists(ProfilesPath) && File.Exists(legacyProfiles))
+        {
+            File.Copy(legacyProfiles, ProfilesPath);
+        }
 
         if (File.Exists(ProfilesPath))
         {

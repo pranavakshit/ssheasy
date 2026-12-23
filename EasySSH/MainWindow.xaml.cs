@@ -2,11 +2,11 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using SSHEasyApp.Dialogs;
-using SSHEasyApp.Models;
-using SSHEasyApp.Services;
+using EasySSH.Dialogs;
+using EasySSH.Models;
+using EasySSH.Services;
 
-namespace SSHEasyApp;
+namespace EasySSH;
 
 public partial class MainWindow : Window
 {

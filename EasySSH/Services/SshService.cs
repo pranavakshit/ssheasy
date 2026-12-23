@@ -1,8 +1,8 @@
 using System.IO;
 using Renci.SshNet;
-using SSHEasyApp.Models;
+using EasySSH.Models;
 
-namespace SSHEasyApp.Services;
+namespace EasySSH.Services;
 
 /// <summary>
 /// Wraps SSH.NET to manage SSH connections and interactive shell streams.

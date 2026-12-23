@@ -1,6 +1,6 @@
 using System.Windows.Media;
 
-namespace SSHEasyApp.Terminal;
+namespace EasySSH.Terminal;
 
 /// <summary>
 /// A single cell in the terminal character grid.

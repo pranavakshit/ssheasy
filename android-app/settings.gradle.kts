@@ -22,6 +22,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "SSHEasy"
+rootProject.name = "EasySSH"
 include(":app")
  

@@ -1,8 +1,8 @@
-<Window x:Class="SSHEasyApp.MainWindow"
+<Window x:Class="EasySSH.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:terminal="clr-namespace:SSHEasyApp.Terminal"
-        Title="SSH Easy" Height="600" Width="900"
+        xmlns:terminal="clr-namespace:EasySSH.Terminal"
+        Title="EasySSH" Height="600" Width="900"
         Background="{StaticResource BgDeep}"
         Foreground="{StaticResource FgDefault}"
         FontFamily="Segoe UI Variable, Segoe UI"
@@ -133,7 +133,7 @@
                     <!-- Empty state -->
                     <Grid x:Name="EmptyStatePanel">
                         <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                            <TextBlock Text="SSH Easy" FontSize="32" FontWeight="SemiBold" 
+                            <TextBlock Text="EasySSH" FontSize="32" FontWeight="SemiBold" 
                                        Foreground="{StaticResource FgSubtle}" HorizontalAlignment="Center"/>
                             <TextBlock Text="Select a connection from the sidebar to begin" 
                                        Foreground="{StaticResource FgMuted}" Margin="0,8,0,0"/>

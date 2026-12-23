@@ -5,7 +5,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 
-namespace SSHEasyApp.Terminal;
+namespace EasySSH.Terminal;
 
 /// <summary>
 /// Custom WPF control that renders a terminal character grid with ANSI color support.

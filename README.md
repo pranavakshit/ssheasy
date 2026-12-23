@@ -1,6 +1,6 @@
-# ssheasy
+# EasySSH
 
-Source repositorty of the online ssh, sftp client [ssheasy.com](https://ssheasy.com)
+Fork & cross-platform evolution of [ssheasy.com](https://ssheasy.com) — Windows Desktop (`EasySSH/`), Android Mobile (`android-app/`), and reference Web/WASM client (`web/`).
 
 ![SSH and open tunnel in new tab](./doc/tunnel.gif)
 

@@ -1,10 +1,10 @@
 using System.Windows;
 using System.Windows.Input;
 using Microsoft.Win32;
-using SSHEasyApp.Models;
-using SSHEasyApp.Services;
+using EasySSH.Models;
+using EasySSH.Services;
 
-namespace SSHEasyApp.Dialogs;
+namespace EasySSH.Dialogs;
 
 public partial class ProfileDialog : Window
 {

@@ -1,9 +1,9 @@
 using System;
 using System.Threading.Tasks;
 using System.Windows;
-using SSHEasyApp.Services;
+using EasySSH.Services;
 
-namespace SSHEasyApp.Dialogs;
+namespace EasySSH.Dialogs;
 
 public partial class RdpWindow : Window
 {

@@ -4,8 +4,8 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
-    <RootNamespace>SSHEasyApp</RootNamespace>
-    <AssemblyName>SSHEasyApp</AssemblyName>
+    <RootNamespace>EasySSH</RootNamespace>
+    <AssemblyName>EasySSH</AssemblyName>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>

@@ -308,7 +308,7 @@ window.onload = function() {
           challenge: Uint8Array.from(
             window.crypto.randomUUID(), c => c.charCodeAt(0)),
           rp: {
-              name: "SSH Easy",
+              name: "EasySSH",
               id: window.location.hostname,
           },
           user: {
@@ -870,7 +870,7 @@ li button {
                 <button type="button" class="btn btn-link col-md-1" onclick="searchAddon.findPrevious($('#searchTxt').val(),{caseSensitive:  $('#matchCaseChb').prop('checked')})">Find Previous</button>
                 <button type="button" class="btn btn-link col-md-1" onclick="toggleFullScreen();">Toggle Fullscreen</button>
                 <button id="toggleFileBrowserBtn" type="button" class="btn btn-link col-md-1">Show File Browser</button>
-                <button type="button" class="btn btn-link col-md-1" onclick="downloadHistory('ssheasy.txt');" title="Download the history of your terminal session">Download</button>
+                <button type="button" class="btn btn-link col-md-1" onclick="downloadHistory('easyssh.txt');" title="Download the history of your terminal session">Download</button>
           </div>
         </div>
 

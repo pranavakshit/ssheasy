@@ -1,4 +1,4 @@
-namespace SSHEasyApp.Models;
+namespace EasySSH.Models;
 
 public enum AuthMethod
 {
