@@ -1,7 +1,7 @@
-package com.pranavakshit.ssh.services
+package `in`.pranavakshit.easyssh.services
 
 import android.content.Context
-import com.pranavakshit.ssh.data.ConnectionProfile
+import `in`.pranavakshit.easyssh.data.ConnectionProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient

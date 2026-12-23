@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "com.pranavakshit.ssh"
+    namespace = "in.pranavakshit.easyssh"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "in.pranavakshit.ssh"
+        applicationId = "in.pranavakshit.easyssh"
         minSdk = 24
         targetSdk = 36
         versionCode = 1

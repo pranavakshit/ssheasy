@@ -1,4 +1,4 @@
-package com.pranavakshit.ssh.data
+package `in`.pranavakshit.easyssh.data
 
 data class ConnectionProfile(
     val id: String = java.util.UUID.randomUUID().toString(),

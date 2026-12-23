@@ -1,4 +1,4 @@
-package com.pranavakshit.ssh
+package `in`.pranavakshit.easyssh
 
 import android.content.Context
 import android.net.Uri
@@ -25,8 +25,8 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import com.pranavakshit.ssh.data.ConnectionProfile
-import com.pranavakshit.ssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.data.ConnectionProfile
+import `in`.pranavakshit.easyssh.ui.MainViewModel
 import java.io.File
 import java.io.FileOutputStream
 

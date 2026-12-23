@@ -1,11 +1,11 @@
-package com.pranavakshit.ssh.ui
+package `in`.pranavakshit.easyssh.ui
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.pranavakshit.ssh.data.ConnectionProfile
-import com.pranavakshit.ssh.data.ProfileManager
-import com.pranavakshit.ssh.services.SshService
+import `in`.pranavakshit.easyssh.data.ConnectionProfile
+import `in`.pranavakshit.easyssh.data.ProfileManager
+import `in`.pranavakshit.easyssh.services.SshService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch

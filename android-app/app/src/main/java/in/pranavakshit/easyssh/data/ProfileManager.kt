@@ -1,4 +1,4 @@
-package com.pranavakshit.ssh.data
+package `in`.pranavakshit.easyssh.data
 
 import android.content.Context
 import com.google.gson.Gson
