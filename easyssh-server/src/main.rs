@@ -76,13 +76,28 @@ fn refresh_cookie_header(token: &str, max_age_secs: i64, secure: bool) -> String
     format!("easyssh_rt={token}; HttpOnly; SameSite=Strict; Path=/v1/auth; Max-Age={max_age_secs}{sec}")
 }
 
+fn trust_2fa_cookie_header(token: &str, max_age_secs: i64, secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!("easyssh_2fa_trust={token}; HttpOnly; SameSite=Strict; Path=/v1/auth; Max-Age={max_age_secs}{sec}")
+}
+
+fn is_native_client(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-easyssh-client")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.starts_with("easyssh-desktop/") || s.starts_with("easyssh-android/"))
+        .unwrap_or(false)
+}
+
 fn auth_response(
     state: &AppState,
+    headers: &HeaderMap,
     user_id: &str,
     email: &str,
     recovery_mode: &str,
     totp_enabled: bool,
     device_label: &str,
+    trusted_device_token: Option<String>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let now = chrono::Utc::now().timestamp();
     let access_token = sign_jwt(
@@ -90,7 +105,7 @@ fn auth_response(
             sub: user_id.to_string(),
             email: email.to_string(),
             iat: now,
-            exp: now + 900, // 15 min access token kept in JS RAM only
+            exp: now + 900, // 15 min access token kept in RAM only
         },
         &state.cfg.jwt_secret,
     )
@@ -103,7 +118,8 @@ fn auth_response(
         .create_refresh_session(user_id, &rt_hash, device_label, 30)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
 
-    let mut resp = Json(json!({
+    let native = is_native_client(headers);
+    let mut payload = json!({
         "accessToken": access_token,
         "user": {
             "id": user_id,
@@ -111,11 +127,23 @@ fn auth_response(
             "recoveryMode": recovery_mode,
             "totpEnabled": totp_enabled,
         }
-    }))
-    .into_response();
+    });
+    if native {
+        payload["refreshToken"] = json!(rt);
+        if let Some(ref td) = trusted_device_token {
+            payload["trustedDeviceToken"] = json!(td);
+        }
+    }
+
+    let mut resp = Json(payload).into_response();
     let cookie = refresh_cookie_header(&rt, 30 * 86400, state.cfg.cookie_secure);
     resp.headers_mut()
         .append(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    if let Some(td) = trusted_device_token {
+        let tc = trust_2fa_cookie_header(&td, 30 * 86400, state.cfg.cookie_secure);
+        resp.headers_mut()
+            .append(header::SET_COOKIE, HeaderValue::from_str(&tc).unwrap());
+    }
     Ok(resp)
 }
 
@@ -157,6 +185,7 @@ struct LoginReq {
     email: String,
     password: String,
     device_label: Option<String>,
+    trusted_device_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +193,15 @@ struct LoginReq {
 struct Login2faReq {
     challenge_id: String,
     code: String,
+    device_label: Option<String>,
+    #[serde(default)]
+    trust_device_30_days: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RefreshBodyReq {
+    refresh_token: Option<String>,
     device_label: Option<String>,
 }
 
@@ -239,11 +277,13 @@ async fn register(
         .map_err(|e| (StatusCode::CONFLICT, Json(json!({ "error": e }))))?;
     auth_response(
         &state,
+        &headers,
         &user.id,
         &user.email,
         &user.recovery_mode,
         user.totp_enabled,
         req.device_label.as_deref().unwrap_or("Web/Client"),
+        None,
     )
 }
 
@@ -269,23 +309,36 @@ async fn login(
         return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid email or password" }))));
     }
     if user.totp_enabled {
-        let ch_id = state
-            .db
-            .create_challenge(&user.id, "login_2fa", 300)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
-        return Ok(Json(json!({
-            "requires2fa": true,
-            "challengeId": ch_id,
-        }))
-        .into_response());
+        let trust_tok = extract_cookie(&headers, "easyssh_2fa_trust")
+            .or_else(|| req.trusted_device_token.clone().filter(|s| !s.trim().is_empty()));
+        let trusted = match trust_tok {
+            Some(tok) => state
+                .db
+                .is_trusted_2fa_device(&user.id, &sha256_hex(&tok))
+                .unwrap_or(false),
+            None => false,
+        };
+        if !trusted {
+            let ch_id = state
+                .db
+                .create_challenge(&user.id, "login_2fa", 300)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+            return Ok(Json(json!({
+                "requires2fa": true,
+                "challengeId": ch_id,
+            }))
+            .into_response());
+        }
     }
     auth_response(
         &state,
+        &headers,
         &user.id,
         &user.email,
         &user.recovery_mode,
         user.totp_enabled,
         req.device_label.as_deref().unwrap_or("Web/Client"),
+        None,
     )
 }
 
@@ -335,21 +388,36 @@ async fn login_2fa(
         return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid or replayed 2FA code" }))));
     }
     state.db.delete_challenge(&req.challenge_id);
+    let trusted_tok = if req.trust_device_30_days {
+        let td = random_token_b64();
+        let label = req.device_label.as_deref().unwrap_or("Trusted Device");
+        let _ = state
+            .db
+            .create_trusted_2fa_device(&user.id, &sha256_hex(&td), label, 30);
+        Some(td)
+    } else {
+        None
+    };
     auth_response(
         &state,
+        &headers,
         &user.id,
         &user.email,
         &user.recovery_mode,
         true,
         req.device_label.as_deref().unwrap_or("Web/Client"),
+        trusted_tok,
     )
 }
 
 async fn refresh_token(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: Option<Json<RefreshBodyReq>>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let body_req = body.map(|b| b.0).unwrap_or_default();
     let rt = extract_cookie(&headers, "easyssh_rt")
+        .or_else(|| body_req.refresh_token.filter(|s| !s.trim().is_empty()))
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, Json(json!({ "error": "No refresh session" }))))?;
     let hash = sha256_hex(&rt);
     let Some(uid) = state
@@ -368,18 +436,49 @@ async fn refresh_token(
     };
     // Rotate refresh token
     let _ = state.db.delete_refresh_token(&hash);
-    auth_response(&state, &user.id, &user.email, &user.recovery_mode, user.totp_enabled, "Rotated Session")
+    auth_response(
+        &state,
+        &headers,
+        &user.id,
+        &user.email,
+        &user.recovery_mode,
+        user.totp_enabled,
+        body_req.device_label.as_deref().unwrap_or("Rotated Session"),
+        None,
+    )
 }
 
-async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(rt) = extract_cookie(&headers, "easyssh_rt") {
-        let _ = state.db.delete_refresh_token(&sha256_hex(&rt));
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<RefreshBodyReq>>,
+) -> Response {
+    let rt = extract_cookie(&headers, "easyssh_rt")
+        .or_else(|| body.and_then(|b| b.0.refresh_token).filter(|s| !s.trim().is_empty()));
+    if let Some(tok) = rt {
+        let _ = state.db.delete_refresh_token(&sha256_hex(&tok));
     }
     let mut resp = Json(json!({ "ok": true })).into_response();
     let clear = refresh_cookie_header("", 0, state.cfg.cookie_secure);
     resp.headers_mut()
         .append(header::SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
     resp
+}
+
+async fn revoke_trusted_2fa_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let count = state
+        .db
+        .revoke_trusted_2fa_devices(&claims.sub)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let mut resp = Json(json!({ "ok": true, "revoked": count })).into_response();
+    let clear = trust_2fa_cookie_header("", 0, state.cfg.cookie_secure);
+    resp.headers_mut()
+        .append(header::SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -808,6 +907,7 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/auth/2fa/setup", post(totp_setup))
         .route("/v1/auth/2fa/enable", post(totp_enable))
         .route("/v1/auth/2fa/disable", post(totp_disable))
+        .route("/v1/auth/2fa/trusted-devices", delete(revoke_trusted_2fa_handler))
         .route("/v1/account/devices", get(list_devices))
         .route("/v1/account/export", get(export_account))
         .route("/v1/account", delete(delete_account_handler))
@@ -866,6 +966,21 @@ mod tests {
         db.hard_delete_account(&u.id).unwrap();
         assert!(db.get_user_by_id(&u.id).unwrap().is_none());
         assert!(db.get_vault(&u.id).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trusted_2fa_device_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("easyssh_2fa_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let u = db.create_user("bob@pranavakshit.in", "hash", "easy_recovery").unwrap();
+        let h = sha256_hex("tok-secret-30d");
+        assert!(!db.is_trusted_2fa_device(&u.id, &h).unwrap());
+        db.create_trusted_2fa_device(&u.id, &h, "Win11", 30).unwrap();
+        assert!(db.is_trusted_2fa_device(&u.id, &h).unwrap());
+        assert_eq!(db.revoke_trusted_2fa_devices(&u.id).unwrap(), 1);
+        assert!(!db.is_trusted_2fa_device(&u.id, &h).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

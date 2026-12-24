@@ -14,6 +14,13 @@ import {
   Shield,
 } from 'lucide-react';
 import { applyTheme, getStoredTheme, subscribeThemeChanges } from './platform/theme';
+import {
+  buildApiBase,
+  getAuthState,
+  subscribeAuth,
+  tryRefreshSession,
+  type AuthState,
+} from './platform/authStore';
 import { getTransport } from './platform/transport';
 import type {
   AppPreferences,
@@ -88,6 +95,12 @@ export function App() {
   const [portableInput, setPortableInput] = useState('');
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [, setThemeTick] = useState(0);
+  const [authState, setAuthStateView] = useState<AuthState>(() => getAuthState());
+  const [authChecking, setAuthChecking] = useState(true);
+  const [offlineMode, setOfflineMode] = useState(false);
+  const authInitDoneRef = useRef(false);
+  const hasResetToken =
+    typeof window !== 'undefined' && Boolean(new URLSearchParams(window.location.search).get('reset'));
 
   const [tabs, setTabs] = useState<TerminalTabSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -150,11 +163,29 @@ export function App() {
     setProfiles(p);
     setKeys(k);
     setKnownHosts(kh);
-    setPrefs({ ...pr, themeMode: pr.themeMode || getStoredTheme() });
+    const mergedPrefs = { ...pr, themeMode: pr.themeMode || getStoredTheme() };
+    setPrefs(mergedPrefs);
+    if (!authInitDoneRef.current) {
+      authInitDoneRef.current = true;
+      try {
+        await tryRefreshSession(buildApiBase(mergedPrefs.syncServerUrl));
+      } finally {
+        setAuthChecking(false);
+      }
+    }
   }, [transport]);
 
   useEffect(() => {
-    refresh().catch((e) => pushToast(String(e), 'error'));
+    const unsubAuth = subscribeAuth((next) => {
+      setAuthStateView(next);
+      if (next.accessToken) {
+        setOfflineMode(false);
+      }
+    });
+    refresh().catch((e) => {
+      pushToast(String(e), 'error');
+      setAuthChecking(false);
+    });
     const unsubTheme = subscribeThemeChanges(() => setThemeTick((t) => t + 1));
 
     let unData: (() => void) | null = null;
@@ -329,6 +360,7 @@ export function App() {
       });
 
     return () => {
+      unsubAuth();
       unsubTheme();
       unData?.();
       unExit?.();
@@ -545,6 +577,63 @@ export function App() {
           </div>
         </div>
       </div>
+    );
+  }
+
+  if (authChecking) {
+    return (
+      <div
+        style={{
+          height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 12,
+          background: 'var(--bg-canvas)',
+          color: 'var(--text-secondary)',
+          fontSize: 13,
+        }}
+      >
+        <div className="brand" style={{ fontSize: 18 }}>
+          <img src="/favicon.svg" alt="" className="brand-mark" style={{ width: 28, height: 28 }} />
+          <span>EasySSH</span>
+        </div>
+        <span>Restoring session…</span>
+      </div>
+    );
+  }
+
+  if (!authState.accessToken && (!offlineMode || hasResetToken)) {
+    return (
+      <>
+        <AccountView
+          fullScreenGate
+          prefs={prefs}
+          onToast={pushToast}
+          onVaultRestored={refresh}
+          onAuthenticated={() => {
+            setOfflineMode(false);
+            setSection('hosts');
+            refresh().catch(() => {});
+          }}
+          onContinueOffline={
+            transport.isDesktop
+              ? () => {
+                  setOfflineMode(true);
+                  setSection('hosts');
+                }
+              : undefined
+          }
+        />
+        <div className="toast-container" aria-live="polite">
+          {toasts.map((t) => (
+            <div key={t.id} className={`toast ${t.kind}`}>
+              <span>{t.message}</span>
+            </div>
+          ))}
+        </div>
+      </>
     );
   }
 

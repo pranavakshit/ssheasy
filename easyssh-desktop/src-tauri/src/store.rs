@@ -65,6 +65,17 @@ struct DiskState {
     keys: Vec<ProtectedKeyRecord>,
     known_hosts: Vec<KnownHostEntry>,
     preferences: AppPreferences,
+    #[serde(default)]
+    refresh_token_dpapi: Option<String>,
+    #[serde(default)]
+    trusted_2fa_token_dpapi: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAuthTokens {
+    pub refresh_token: Option<String>,
+    pub trusted_device_token: Option<String>,
 }
 
 pub struct AppStore {
@@ -458,6 +469,58 @@ impl AppStore {
         guard.state.preferences = prefs.clone();
         self.save_locked(&guard)?;
         Ok(prefs)
+    }
+
+    pub fn get_auth_tokens(&self) -> StoredAuthTokens {
+        let guard = self.inner.lock().unwrap();
+        let refresh_token = guard
+            .state
+            .refresh_token_dpapi
+            .as_deref()
+            .and_then(|b| dpapi::unprotect_secret(b).ok())
+            .map(|z| z.to_string());
+        let trusted_device_token = guard
+            .state
+            .trusted_2fa_token_dpapi
+            .as_deref()
+            .and_then(|b| dpapi::unprotect_secret(b).ok())
+            .map(|z| z.to_string());
+        StoredAuthTokens {
+            refresh_token,
+            trusted_device_token,
+        }
+    }
+
+    pub fn save_auth_tokens(
+        &self,
+        refresh_token: Option<String>,
+        trusted_device_token: Option<String>,
+    ) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(rt) = refresh_token {
+            guard.state.refresh_token_dpapi = if rt.is_empty() {
+                None
+            } else {
+                Some(dpapi::protect_secret(&rt)?)
+            };
+        }
+        if let Some(td) = trusted_device_token {
+            guard.state.trusted_2fa_token_dpapi = if td.is_empty() {
+                None
+            } else {
+                Some(dpapi::protect_secret(&td)?)
+            };
+        }
+        self.save_locked(&guard)
+    }
+
+    pub fn clear_refresh_token(&self, also_clear_trusted_2fa: bool) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.state.refresh_token_dpapi = None;
+        if also_clear_trusted_2fa {
+            guard.state.trusted_2fa_token_dpapi = None;
+        }
+        self.save_locked(&guard)
     }
 
     pub fn export_decrypted_vault_json(&self) -> Result<String, String> {

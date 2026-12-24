@@ -44,3 +44,7 @@
 # Android Auto Car App Library
 -keep class androidx.car.app.** { *; }
 -dontwarn androidx.car.app.**
+
+# ZXing QR Code generator (2FA setup)
+-keep class com.google.zxing.** { *; }
+-dontwarn com.google.zxing.**

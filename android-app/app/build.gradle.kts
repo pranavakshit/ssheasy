@@ -98,6 +98,9 @@ dependencies {
     // Gson for simple SharedPreferences serialization
     implementation("com.google.code.gson:gson:2.10.1")
 
+    // Pure-Java QR matrix encoder for offline 2FA setup QR codes
+    implementation("com.google.zxing:core:3.5.3")
+
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

@@ -4,8 +4,11 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.gson.Gson
+import com.google.gson.JsonObject
 import `in`.pranavakshit.easyssh.data.AppPreferences
 import `in`.pranavakshit.easyssh.data.AuthMethod
+import `in`.pranavakshit.easyssh.data.AuthSessionStore
 import `in`.pranavakshit.easyssh.data.ConnectionProfile
 import `in`.pranavakshit.easyssh.data.EnvTag
 import `in`.pranavakshit.easyssh.data.HostKeyVerificationResult
@@ -26,19 +29,76 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import net.schmizz.sshj.sftp.RemoteResourceInfo
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val profileManager = ProfileManager(application)
     private val keyManager = KeyManager(application)
     private val prefsManager = PreferencesManager(application)
+    val authStore = AuthSessionStore(application)
+    private val authGson = Gson()
+    private val refreshMutex = Mutex()
     val knownHosts = KnownHostsStore(application)
     val profiles = profileManager.profilesFlow
     val keys = keyManager.keysFlow
     val preferences = prefsManager.flow
+
+    // ---- Persistent Account / Auth / Vault State (RAM access token + Keystore refresh/2FA trust) ----
+    private val _authChecking = MutableStateFlow(true)
+    val authChecking = _authChecking.asStateFlow()
+
+    private val _offlineMode = MutableStateFlow(false)
+    val offlineMode = _offlineMode.asStateFlow()
+
+    private val _accessToken = MutableStateFlow<String?>(null)
+    val accessToken = _accessToken.asStateFlow()
+
+    private val _signedInEmail = MutableStateFlow<String?>(null)
+    val signedInEmail = _signedInEmail.asStateFlow()
+
+    private val _recoveryMode = MutableStateFlow("easy_recovery")
+    val recoveryMode = _recoveryMode.asStateFlow()
+
+    private val _totpEnabled = MutableStateFlow(false)
+    val totpEnabled = _totpEnabled.asStateFlow()
+
+    private val _vaultVersion = MutableStateFlow(0L)
+    val vaultVersion = _vaultVersion.asStateFlow()
+
+    private val _snapshotCount = MutableStateFlow(0)
+    val snapshotCount = _snapshotCount.asStateFlow()
+
+    private val _vaultPass = MutableStateFlow("")
+    val vaultPass = _vaultPass.asStateFlow()
+
+    private val _challengeId = MutableStateFlow<String?>(null)
+    val challengeId = _challengeId.asStateFlow()
+
+    private val _totpSecret = MutableStateFlow<String?>(null)
+    val totpSecret = _totpSecret.asStateFlow()
+
+    private val _totpOtpauthUrl = MutableStateFlow<String?>(null)
+    val totpOtpauthUrl = _totpOtpauthUrl.asStateFlow()
+
+    private val _backupCodes = MutableStateFlow<List<String>?>(null)
+    val backupCodes = _backupCodes.asStateFlow()
+
+    private val _authBusy = MutableStateFlow(false)
+    val authBusy = _authBusy.asStateFlow()
+
+    private val _authMessage = MutableStateFlow<String?>(null)
+    val authMessage = _authMessage.asStateFlow()
+
+    @Volatile
+    private var pendingLoginPassword: String = ""
 
     val sshService: SshService get() = SessionHub.sshService
 
@@ -109,6 +169,441 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         KeepAliveService.onDisconnectRequested = {
             disconnect()
+        }
+        viewModelScope.launch {
+            try {
+                tryRefreshSessionSync()
+            } finally {
+                _authChecking.value = false
+            }
+        }
+    }
+
+    private fun apiBase(): String = preferences.value.syncServerUrl.trimEnd('/')
+
+    fun consumeAuthMessage() {
+        _authMessage.value = null
+    }
+
+    fun setVaultPass(value: String) {
+        _vaultPass.value = value
+    }
+
+    fun continueOffline() {
+        _offlineMode.value = true
+    }
+
+    fun cancel2faChallenge() {
+        _challengeId.value = null
+        pendingLoginPassword = ""
+    }
+
+    fun dismissTotpSetup() {
+        _totpSecret.value = null
+        _totpOtpauthUrl.value = null
+    }
+
+    fun dismissBackupCodes() {
+        _backupCodes.value = null
+    }
+
+    private suspend fun rawApiCall(
+        method: String,
+        path: String,
+        bodyJson: String? = null,
+        bearer: String? = null,
+    ): Pair<Int, JsonObject> = withContext(Dispatchers.IO) {
+        val conn = (URL("${apiBase()}$path").openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 12_000
+            readTimeout = 20_000
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("X-EasySSH-Client", "easyssh-android/1.1")
+            bearer?.let { setRequestProperty("Authorization", "Bearer $it") }
+            if (bodyJson != null) {
+                doOutput = true
+                outputStream.use { it.write(bodyJson.toByteArray(Charsets.UTF_8)) }
+            }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader()?.readText().orEmpty()
+        val obj = runCatching { authGson.fromJson(text, JsonObject::class.java) }.getOrNull() ?: JsonObject()
+        code to obj
+    }
+
+    private suspend fun apiCall(
+        method: String,
+        path: String,
+        bodyJson: String? = null,
+        retryOn401: Boolean = true,
+    ): Pair<Int, JsonObject> {
+        val res = rawApiCall(method, path, bodyJson, _accessToken.value)
+        if (res.first == 401 && retryOn401 && path != "/v1/auth/refresh" && path != "/v1/auth/login") {
+            if (tryRefreshSessionSync()) {
+                return rawApiCall(method, path, bodyJson, _accessToken.value)
+            }
+        }
+        return res
+    }
+
+    private fun applyAuthPayload(json: JsonObject, setVaultPasswordFrom: String? = null) {
+        val at = json.get("accessToken")?.asString
+        val rt = json.get("refreshToken")?.takeUnless { it.isJsonNull }?.asString
+        val td = json.get("trustedDeviceToken")?.takeUnless { it.isJsonNull }?.asString
+        val u = json.getAsJsonObject("user")
+        val userEmail = u?.get("email")?.asString.orEmpty()
+        val mode = u?.get("recoveryMode")?.asString ?: "easy_recovery"
+        val totp = u?.get("totpEnabled")?.asBoolean ?: false
+        if (!at.isNullOrBlank() && userEmail.isNotBlank()) {
+            authStore.saveSession(rt, td, userEmail, mode, totp)
+            _accessToken.value = at
+            _signedInEmail.value = userEmail
+            _recoveryMode.value = mode
+            _totpEnabled.value = totp
+            _offlineMode.value = false
+            if (!setVaultPasswordFrom.isNullOrEmpty()) {
+                _vaultPass.value = setVaultPasswordFrom
+            }
+        }
+    }
+
+    private suspend fun tryRefreshSessionSync(): Boolean = refreshMutex.withLock {
+        val rt = authStore.getRefreshToken() ?: return@withLock false
+        return@withLock runCatching {
+            val body = authGson.toJson(mapOf("refreshToken" to rt, "deviceLabel" to "EasySSH Android"))
+            val (code, json) = rawApiCall("POST", "/v1/auth/refresh", body, null)
+            if (code in 200..299) {
+                applyAuthPayload(json)
+                refreshVaultMetaInternal()
+                true
+            } else {
+                if (code == 401) {
+                    authStore.clearSession(clearTrusted2fa = false)
+                    _accessToken.value = null
+                    _signedInEmail.value = null
+                }
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    private suspend fun refreshVaultMetaInternal() {
+        val (code, json) = apiCall("GET", "/v1/vault")
+        if (code in 200..299) {
+            val v = json.get("vault")?.takeUnless { it.isJsonNull }?.asJsonObject
+            _vaultVersion.value = v?.get("version")?.asLong ?: 0L
+            _snapshotCount.value = json.getAsJsonArray("snapshots")?.size() ?: 0
+        }
+    }
+
+    fun login(email: String, password: String) {
+        if (_authBusy.value) return
+        _authBusy.value = true
+        viewModelScope.launch {
+            runCatching {
+                val payload = mutableMapOf(
+                    "email" to email.trim(),
+                    "password" to password,
+                    "deviceLabel" to "EasySSH Android",
+                )
+                authStore.getTrusted2faToken()?.let { payload["trustedDeviceToken"] = it }
+                val (code, json) = rawApiCall("POST", "/v1/auth/login", authGson.toJson(payload), null)
+                if (code in 200..299) {
+                    if (json.get("requires2fa")?.asBoolean == true) {
+                        pendingLoginPassword = password
+                        _challengeId.value = json.get("challengeId")?.asString
+                        _authMessage.value = "Enter your 6-digit authenticator code or backup code."
+                    } else {
+                        pendingLoginPassword = ""
+                        applyAuthPayload(json, setVaultPasswordFrom = password)
+                        refreshVaultMetaInternal()
+                        _authMessage.value = "Signed in to EasySSH Sync."
+                    }
+                } else {
+                    _authMessage.value = json.get("error")?.asString ?: "Sign in failed ($code)"
+                }
+            }.onFailure {
+                _authMessage.value = "Sign in failed: ${it.message}"
+            }
+            _authBusy.value = false
+        }
+    }
+
+    fun register(email: String, password: String, easyRecovery: Boolean) {
+        if (_authBusy.value) return
+        _authBusy.value = true
+        viewModelScope.launch {
+            runCatching {
+                val payload = mapOf(
+                    "email" to email.trim(),
+                    "password" to password,
+                    "recoveryMode" to if (easyRecovery) "easy_recovery" else "zero_knowledge",
+                    "deviceLabel" to "EasySSH Android",
+                )
+                val (code, json) = rawApiCall("POST", "/v1/auth/register", authGson.toJson(payload), null)
+                if (code in 200..299) {
+                    applyAuthPayload(json, setVaultPasswordFrom = password)
+                    refreshVaultMetaInternal()
+                    _authMessage.value = "Account created."
+                } else {
+                    _authMessage.value = json.get("error")?.asString ?: "Registration failed ($code)"
+                }
+            }.onFailure {
+                _authMessage.value = "Registration failed: ${it.message}"
+            }
+            _authBusy.value = false
+        }
+    }
+
+    fun verify2fa(otpCode: String, trustDevice30Days: Boolean) {
+        val chId = _challengeId.value ?: return
+        if (_authBusy.value) return
+        _authBusy.value = true
+        viewModelScope.launch {
+            runCatching {
+                val body = authGson.toJson(
+                    mapOf(
+                        "challengeId" to chId,
+                        "code" to otpCode.trim(),
+                        "deviceLabel" to "EasySSH Android",
+                        "trustDevice30Days" to trustDevice30Days,
+                    )
+                )
+                val (code, json) = rawApiCall("POST", "/v1/auth/login/2fa", body, null)
+                if (code in 200..299) {
+                    val pw = pendingLoginPassword
+                    pendingLoginPassword = ""
+                    _challengeId.value = null
+                    applyAuthPayload(json, setVaultPasswordFrom = pw)
+                    refreshVaultMetaInternal()
+                    _authMessage.value = if (trustDevice30Days) {
+                        "2FA verified — this device is trusted for 30 days."
+                    } else {
+                        "2FA verified — signed in."
+                    }
+                } else {
+                    _authMessage.value = json.get("error")?.asString ?: "2FA verification failed"
+                }
+            }.onFailure {
+                _authMessage.value = "2FA verification failed: ${it.message}"
+            }
+            _authBusy.value = false
+        }
+    }
+
+    fun forgotPassword(email: String) {
+        if (_authBusy.value) return
+        _authBusy.value = true
+        viewModelScope.launch {
+            runCatching {
+                val (_, json) = rawApiCall(
+                    "POST",
+                    "/v1/auth/forgot-password",
+                    authGson.toJson(mapOf("email" to email.trim())),
+                    null,
+                )
+                _authMessage.value = json.get("message")?.asString ?: "Reset instructions sent if account exists."
+            }.onFailure {
+                _authMessage.value = "Request failed: ${it.message}"
+            }
+            _authBusy.value = false
+        }
+    }
+
+    fun resetPassword(token: String, newPassword: String, onSuccess: () -> Unit) {
+        if (_authBusy.value) return
+        _authBusy.value = true
+        viewModelScope.launch {
+            runCatching {
+                val body = authGson.toJson(mapOf("token" to token.trim(), "newPassword" to newPassword))
+                val (code, json) = rawApiCall("POST", "/v1/auth/reset-password", body, null)
+                if (code in 200..299) {
+                    authStore.clearTrusted2faOnly()
+                    val kept = json.get("vaultPreserved")?.asBoolean == true
+                    _authMessage.value = if (kept) {
+                        "Password reset! Easy Recovery vault preserved."
+                    } else {
+                        "Password reset! Use Recovery Key for prior Zero-Knowledge backups."
+                    }
+                    onSuccess()
+                } else {
+                    _authMessage.value = json.get("error")?.asString ?: "Reset failed"
+                }
+            }.onFailure {
+                _authMessage.value = "Reset failed: ${it.message}"
+            }
+            _authBusy.value = false
+        }
+    }
+
+    fun logout() {
+        viewModelScope.launch {
+            val rt = authStore.getRefreshToken()
+            runCatching {
+                val body = rt?.let { authGson.toJson(mapOf("refreshToken" to it)) }
+                rawApiCall("POST", "/v1/auth/logout", body, null)
+            }
+            authStore.clearSession(clearTrusted2fa = false)
+            _accessToken.value = null
+            _signedInEmail.value = null
+            _vaultPass.value = ""
+            _vaultVersion.value = 0L
+            _snapshotCount.value = 0
+            _challengeId.value = null
+            _totpSecret.value = null
+            _totpOtpauthUrl.value = null
+            _backupCodes.value = null
+            _offlineMode.value = false
+            pendingLoginPassword = ""
+            _authMessage.value = "Signed out."
+        }
+    }
+
+    fun pushCloudVault() {
+        val mail = _signedInEmail.value ?: return
+        val pass = _vaultPass.value
+        if (pass.isEmpty() || _authBusy.value) return
+        _authBusy.value = true
+        viewModelScope.launch {
+            runCatching {
+                val body = withContext(Dispatchers.Default) {
+                    `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto.buildCloudPushBodyJson(
+                        exportVaultPayloadJson(),
+                        mail,
+                        pass,
+                        _vaultVersion.value,
+                        _recoveryMode.value,
+                    )
+                }
+                val (code, json) = apiCall("PUT", "/v1/vault", body)
+                when {
+                    code == 409 -> _authMessage.value = "Newer cloud version exists — tap Pull first."
+                    code in 200..299 -> {
+                        _vaultVersion.value = json.get("version")?.asLong ?: (_vaultVersion.value + 1)
+                        _authMessage.value = "Encrypted vault pushed (v${_vaultVersion.value})."
+                    }
+                    else -> _authMessage.value = json.get("error")?.asString ?: "Push failed ($code)"
+                }
+            }.onFailure { _authMessage.value = "Push failed: ${it.message}" }
+            _authBusy.value = false
+        }
+    }
+
+    fun pullCloudVault() {
+        val mail = _signedInEmail.value ?: return
+        val pass = _vaultPass.value
+        if (pass.isEmpty() || _authBusy.value) return
+        _authBusy.value = true
+        viewModelScope.launch {
+            runCatching {
+                val (code, json) = apiCall("GET", "/v1/vault")
+                if (code !in 200..299) error(json.get("error")?.asString ?: "Pull failed")
+                val v = json.get("vault")?.takeUnless { it.isJsonNull }?.asJsonObject
+                    ?: run {
+                        _authMessage.value = "No cloud vault backup found yet."
+                        return@launch
+                    }
+                val pt = withContext(Dispatchers.Default) {
+                    `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto.decryptCloudPullJson(
+                        v.get("ciphertextB64").asString,
+                        v.get("nonceB64").asString,
+                        v.get("kdfSaltB64").asString,
+                        v.get("clientWrappedDekB64").asString,
+                        mail,
+                        pass,
+                    )
+                }
+                val count = mergeVaultPayloadJson(pt)
+                _vaultVersion.value = v.get("version").asLong
+                _snapshotCount.value = json.getAsJsonArray("snapshots")?.size() ?: 0
+                _authMessage.value = "Restored v${_vaultVersion.value} ($count item(s) merged)."
+            }.onFailure { _authMessage.value = "Pull failed: ${it.message}" }
+            _authBusy.value = false
+        }
+    }
+
+    fun switchRecoveryMode(nextMode: String) {
+        viewModelScope.launch {
+            val body = """{"targetMode":"$nextMode","pruneSnapshots":false}"""
+            val (code, json) = apiCall("PUT", "/v1/vault/recovery-mode", body)
+            if (code in 200..299) {
+                _recoveryMode.value = nextMode
+                _signedInEmail.value?.let { authStore.updateUserMeta(it, nextMode, _totpEnabled.value) }
+                _authMessage.value = "Switched to $nextMode"
+            } else {
+                _authMessage.value = json.get("error")?.asString ?: "Switch failed"
+            }
+        }
+    }
+
+    fun start2faSetup() {
+        viewModelScope.launch {
+            val (code, json) = apiCall("POST", "/v1/auth/2fa/setup")
+            if (code in 200..299) {
+                _totpSecret.value = json.get("secret")?.asString
+                _totpOtpauthUrl.value = json.get("otpauthUrl")?.asString
+            } else {
+                _authMessage.value = json.get("error")?.asString ?: "2FA setup failed"
+            }
+        }
+    }
+
+    fun enable2fa(confirmCode: String) {
+        viewModelScope.launch {
+            val (code, json) = apiCall("POST", "/v1/auth/2fa/enable", authGson.toJson(mapOf("code" to confirmCode.trim())))
+            if (code in 200..299) {
+                _totpEnabled.value = true
+                _signedInEmail.value?.let { authStore.updateUserMeta(it, _recoveryMode.value, true) }
+                _totpSecret.value = null
+                _totpOtpauthUrl.value = null
+                val arr = json.getAsJsonArray("backupCodes")
+                _backupCodes.value = arr?.map { it.asString } ?: emptyList()
+                _authMessage.value = "2FA enabled! Save your 8 backup codes."
+            } else {
+                _authMessage.value = json.get("error")?.asString ?: "Invalid code"
+            }
+        }
+    }
+
+    fun disable2fa() {
+        viewModelScope.launch {
+            val (code, _) = apiCall("POST", "/v1/auth/2fa/disable")
+            if (code in 200..299) {
+                _totpEnabled.value = false
+                authStore.clearTrusted2faOnly()
+                _signedInEmail.value?.let { authStore.updateUserMeta(it, _recoveryMode.value, false) }
+                _authMessage.value = "2FA disabled and trusted devices cleared."
+            }
+        }
+    }
+
+    fun revokeTrustedDevices() {
+        viewModelScope.launch {
+            val (code, json) = apiCall("DELETE", "/v1/auth/2fa/trusted-devices")
+            if (code in 200..299) {
+                authStore.clearTrusted2faOnly()
+                val n = json.get("revoked")?.asInt ?: 0
+                _authMessage.value = "Revoked $n trusted 2FA device(s)."
+            } else {
+                _authMessage.value = json.get("error")?.asString ?: "Failed to revoke trusted devices"
+            }
+        }
+    }
+
+    fun deleteAccountPermanently() {
+        viewModelScope.launch {
+            val (code, _) = apiCall("DELETE", "/v1/account")
+            if (code in 200..299) {
+                authStore.clearSession(clearTrusted2fa = true)
+                _accessToken.value = null
+                _signedInEmail.value = null
+                _vaultPass.value = ""
+                _vaultVersion.value = 0L
+                _snapshotCount.value = 0
+                _offlineMode.value = false
+                _authMessage.value = "Account permanently deleted."
+            }
         }
     }
 
@@ -515,6 +1010,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         profileManager.clearAll()
         keyManager.clearAll()
         prefsManager.clearAll()
+        authStore.clearAll()
         knownHosts.clearAll()
         CryptoManager.clearKey()
         val keysDir = File(context.filesDir, "keys")

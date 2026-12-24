@@ -117,7 +117,16 @@ impl Db {
                  token_hash TEXT NOT NULL UNIQUE,
                  expires_at INTEGER NOT NULL,
                  used INTEGER NOT NULL DEFAULT 0
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS trusted_2fa_devices (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 device_label TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 expires_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_trusted_2fa_user ON trusted_2fa_devices(user_id);",
         )
         .map_err(|e| format!("Schema init failed: {e}"))?;
         Ok(Self {
@@ -294,7 +303,57 @@ impl Db {
         .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM backup_codes WHERE user_id=?1", params![user_id])
             .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trusted_2fa_devices WHERE user_id=?1", params![user_id])
+            .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn create_trusted_2fa_device(
+        &self,
+        user_id: &str,
+        token_hash: &str,
+        device_label: &str,
+        ttl_days: i64,
+    ) -> Result<(), String> {
+        let now = Utc::now();
+        let exp = (now + chrono::Duration::days(ttl_days)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO trusted_2fa_devices (id, user_id, token_hash, device_label, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![Uuid::new_v4().to_string(), user_id, token_hash, device_label, now.to_rfc3339(), exp],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn is_trusted_2fa_device(&self, user_id: &str, token_hash: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let exp: Option<String> = conn
+            .query_row(
+                "SELECT expires_at FROM trusted_2fa_devices WHERE user_id=?1 AND token_hash=?2",
+                params![user_id, token_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(exp_str) = exp {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&exp_str) {
+                if dt.with_timezone(&Utc) > Utc::now() {
+                    return Ok(true);
+                }
+            }
+            let _ = conn.execute(
+                "DELETE FROM trusted_2fa_devices WHERE token_hash=?1",
+                params![token_hash],
+            );
+        }
+        Ok(false)
+    }
+
+    pub fn revoke_trusted_2fa_devices(&self, user_id: &str) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM trusted_2fa_devices WHERE user_id=?1", params![user_id])
+            .map_err(|e| e.to_string())
     }
 
     pub fn update_totp_step(&self, user_id: &str, step: i64) -> Result<(), String> {
@@ -392,8 +451,10 @@ impl Db {
             .map_err(|e| e.to_string())?;
         tx.execute("UPDATE users SET password_hash=?1 WHERE id=?2", params![new_password_hash, uid])
             .map_err(|e| e.to_string())?;
-        // Invalidate existing refresh tokens on password reset
+        // Invalidate existing refresh tokens and 30-day trusted 2FA devices on password reset
         tx.execute("DELETE FROM refresh_sessions WHERE user_id=?1", params![uid])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trusted_2fa_devices WHERE user_id=?1", params![uid])
             .map_err(|e| e.to_string())?;
         // If user is in Zero-Knowledge mode, old cloud vault CANNOT be decrypted by new password — wipe vault atomically
         let mode: String = tx
@@ -553,6 +614,7 @@ impl Db {
         tx.execute("DELETE FROM backup_codes WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM login_challenges WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM reset_tokens WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trusted_2fa_devices WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM users WHERE id=?1", params![user_id]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }

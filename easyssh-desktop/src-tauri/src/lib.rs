@@ -516,6 +516,25 @@ fn launch_mstsc(local_port: u16) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn auth_get_tokens(state: State<'_, AppState>) -> store::StoredAuthTokens {
+    state.store.get_auth_tokens()
+}
+
+#[tauri::command]
+fn auth_save_tokens(
+    state: State<'_, AppState>,
+    refresh_token: Option<String>,
+    trusted_device_token: Option<String>,
+) -> Result<(), String> {
+    state.store.save_auth_tokens(refresh_token, trusted_device_token)
+}
+
+#[tauri::command]
+fn auth_clear_tokens(state: State<'_, AppState>, clear_trusted_2fa: bool) -> Result<(), String> {
+    state.store.clear_refresh_token(clear_trusted_2fa)
+}
+
+#[tauri::command]
 fn vault_generate_recovery_key() -> String {
     easyssh_core::crypto::generate_recovery_key().to_string()
 }
@@ -648,6 +667,9 @@ pub fn run() {
             stop_local_tunnel,
             list_active_tunnels,
             launch_mstsc,
+            auth_get_tokens,
+            auth_save_tokens,
+            auth_clear_tokens,
             vault_generate_recovery_key,
             vault_export_backup_file,
             vault_import_backup_file,

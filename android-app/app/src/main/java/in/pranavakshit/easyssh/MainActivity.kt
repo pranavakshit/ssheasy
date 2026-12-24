@@ -101,7 +101,32 @@ class MainActivity : ComponentActivity() {
 fun AppNavigation(viewModel: MainViewModel, onPickKey: ((String) -> Unit) -> Unit) {
     val navController = rememberNavController()
     val isConnected by viewModel.isConnected.collectAsState()
+    val authChecking by viewModel.authChecking.collectAsState()
+    val signedInEmail by viewModel.signedInEmail.collectAsState()
+    val offlineMode by viewModel.offlineMode.collectAsState()
     var editingProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
+
+    if (authChecking && !isConnected) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            CircularProgressIndicator()
+            Spacer(Modifier.height(12.dp))
+            Text("Restoring session…", style = MaterialTheme.typography.bodyMedium)
+        }
+        return
+    }
+
+    if (signedInEmail == null && !offlineMode && !isConnected) {
+        AccountScreen(
+            viewModel = viewModel,
+            fullScreenGate = true,
+            onContinueOffline = { viewModel.continueOffline() },
+        )
+        return
+    }
 
     NavHost(navController = navController, startDestination = if (isConnected) "connected" else "home") {
         composable("home") {

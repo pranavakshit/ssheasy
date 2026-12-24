@@ -15,12 +15,17 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import { Modal } from '../components/Modal';
 import {
   apiFetch,
   buildApiBase,
   clearAuthState,
+  clearNativeAuthTokens,
   getAuthState,
+  getDesktopRefreshToken,
+  getDesktopTrusted2faToken,
+  persistNativeAuthTokens,
   setAuthState,
   subscribeAuth,
   tryRefreshSession,
@@ -34,9 +39,19 @@ interface AccountViewProps {
   prefs: AppPreferences;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
   onVaultRestored?: () => void;
+  fullScreenGate?: boolean;
+  onAuthenticated?: () => void;
+  onContinueOffline?: () => void;
 }
 
-export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProps) {
+export function AccountView({
+  prefs,
+  onToast,
+  onVaultRestored,
+  fullScreenGate = false,
+  onAuthenticated,
+  onContinueOffline,
+}: AccountViewProps) {
   const transport = getTransport();
   const apiBase = buildApiBase(prefs.syncServerUrl);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -63,6 +78,7 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
 
   const [challengeId, setChallengeId] = useState<string | null>(null);
   const [otpCode, setOtpCode] = useState('');
+  const [trustDevice30Days, setTrustDevice30Days] = useState(true);
 
   // Cloud vault state
   const [vaultVersion, setVaultVersion] = useState<number>(0);
@@ -86,11 +102,11 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
 
   useEffect(() => {
     const unsub = subscribeAuth(setAuth);
-    if (!getAuthState().accessToken && authTab !== 'reset') {
+    if (!fullScreenGate && !getAuthState().accessToken && authTab !== 'reset') {
       tryRefreshSession(apiBase).catch(() => {});
     }
     return unsub;
-  }, [apiBase, authTab]);
+  }, [apiBase, authTab, fullScreenGate]);
 
   useEffect(() => {
     if (!auth.accessToken) return;
@@ -113,16 +129,26 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
     }, secs * 1000);
   };
 
+  const deviceLabel = transport.isDesktop
+    ? 'EasySSH Windows'
+    : navigator.userAgent.slice(0, 60) || 'EasySSH Web';
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     try {
+      const trustedDeviceToken = transport.isDesktop ? await getDesktopTrusted2faToken() : null;
       const resp = await apiFetch(
         apiBase,
         '/v1/auth/login',
         {
           method: 'POST',
-          body: JSON.stringify({ email, password, deviceLabel: navigator.userAgent.slice(0, 60) }),
+          body: JSON.stringify({
+            email,
+            password,
+            deviceLabel,
+            ...(trustedDeviceToken ? { trustedDeviceToken } : {}),
+          }),
         },
         false,
       );
@@ -132,10 +158,12 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
         setChallengeId(data.challengeId);
         onToast('Enter your 6-digit authenticator code or backup code.', 'info');
       } else {
+        await persistNativeAuthTokens(data.refreshToken, data.trustedDeviceToken);
         setAuthState({ accessToken: data.accessToken, user: data.user });
         setVaultPass(password);
         setPassword('');
         onToast('Signed in to EasySSH Sync.', 'success');
+        onAuthenticated?.();
       }
     } catch (err) {
       onToast(String(err), 'error');
@@ -154,18 +182,30 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
         '/v1/auth/login/2fa',
         {
           method: 'POST',
-          body: JSON.stringify({ challengeId, code: otpCode, deviceLabel: navigator.userAgent.slice(0, 60) }),
+          body: JSON.stringify({
+            challengeId,
+            code: otpCode,
+            deviceLabel,
+            trustDevice30Days,
+          }),
         },
         false,
       );
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || '2FA verification failed');
+      await persistNativeAuthTokens(data.refreshToken, data.trustedDeviceToken);
       setAuthState({ accessToken: data.accessToken, user: data.user });
       setChallengeId(null);
       setOtpCode('');
       setVaultPass(password);
       setPassword('');
-      onToast('2FA verified — signed in.', 'success');
+      onToast(
+        trustDevice30Days
+          ? '2FA verified — this device is trusted for 30 days.'
+          : '2FA verified — signed in.',
+        'success',
+      );
+      onAuthenticated?.();
     } catch (err) {
       onToast(String(err), 'error');
     } finally {
@@ -186,17 +226,19 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
             email,
             password,
             recoveryMode: regMode,
-            deviceLabel: navigator.userAgent.slice(0, 60),
+            deviceLabel,
           }),
         },
         false,
       );
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'Registration failed');
+      await persistNativeAuthTokens(data.refreshToken, data.trustedDeviceToken);
       setAuthState({ accessToken: data.accessToken, user: data.user });
       setVaultPass(password);
       setPassword('');
       onToast('Account created.', 'success');
+      onAuthenticated?.();
     } catch (err) {
       onToast(String(err), 'error');
     } finally {
@@ -255,7 +297,17 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
   };
 
   const handleLogout = async () => {
-    await apiFetch(apiBase, '/v1/auth/logout', { method: 'POST' }, false).catch(() => {});
+    const rt = transport.isDesktop ? await getDesktopRefreshToken() : null;
+    await apiFetch(
+      apiBase,
+      '/v1/auth/logout',
+      {
+        method: 'POST',
+        ...(rt ? { body: JSON.stringify({ refreshToken: rt }) } : {}),
+      },
+      false,
+    ).catch(() => {});
+    await clearNativeAuthTokens(false);
     clearAuthState(true);
     setVaultPass('');
     onToast('Signed out.', 'info');
@@ -393,6 +445,17 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
     onToast('2FA enabled! Save your 8 single-use backup codes.', 'success');
   };
 
+  const handleRevokeTrustedDevices = async () => {
+    const resp = await apiFetch(apiBase, '/v1/auth/2fa/trusted-devices', { method: 'DELETE' });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) {
+      await clearNativeAuthTokens(true);
+      onToast(`Revoked ${data.revoked ?? 0} trusted 2FA device(s).`, 'info');
+    } else {
+      onToast(data.error || 'Failed to revoke trusted devices', 'error');
+    }
+  };
+
   const handleSwitchMode = async () => {
     if (!switchTarget || !auth.user) return;
     const resp = await apiFetch(apiBase, '/v1/vault/recovery-mode', {
@@ -438,6 +501,7 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
       onToast(data.error || 'Delete failed', 'error');
       return;
     }
+    await clearNativeAuthTokens(true);
     clearAuthState(true);
     setVaultPass('');
     setDeleteOpen(false);
@@ -497,7 +561,7 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
     </section>
   );
 
-  if (auth.user && auth.accessToken) {
+  if (auth.user && auth.accessToken && !fullScreenGate) {
     const user = auth.user;
     return (
       <div className="page-scroll">
@@ -580,32 +644,40 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
 
           <section className="settings-section">
             <h2><KeyRound size={15} style={{ verticalAlign: -2, marginRight: 6 }} />Two-Factor Authentication (Optional TOTP)</h2>
-            <div className="settings-row">
+            <div className="settings-row" style={{ flexWrap: 'wrap', gap: 10 }}>
               <div>
                 <strong>Status: {user.totpEnabled ? 'Enabled (RFC 6238)' : 'Disabled'}</strong>
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  6-digit rotating authenticator codes + 8 single-use hashed backup codes.
+                  Scan QR code in any authenticator app + 8 single-use hashed backup codes.
                 </div>
               </div>
-              {user.totpEnabled ? (
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  onClick={async () => {
-                    const resp = await apiFetch(apiBase, '/v1/auth/2fa/disable', { method: 'POST' });
-                    if (resp.ok) {
-                      updateAuthUser({ totpEnabled: false });
-                      onToast('2FA disabled.', 'info');
-                    }
-                  }}
-                >
-                  Disable 2FA
-                </button>
-              ) : (
-                <button type="button" className="btn btn-primary btn-sm" onClick={handleStart2faSetup}>
-                  Enable 2FA
-                </button>
-              )}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {user.totpEnabled ? (
+                  <>
+                    <button type="button" className="btn btn-sm" onClick={handleRevokeTrustedDevices}>
+                      Revoke Trusted Devices
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={async () => {
+                        const resp = await apiFetch(apiBase, '/v1/auth/2fa/disable', { method: 'POST' });
+                        if (resp.ok) {
+                          await clearNativeAuthTokens(true);
+                          updateAuthUser({ totpEnabled: false });
+                          onToast('2FA disabled and trusted devices cleared.', 'info');
+                        }
+                      }}
+                    >
+                      Disable 2FA
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="btn btn-primary btn-sm" onClick={handleStart2faSetup}>
+                    Enable 2FA
+                  </button>
+                )}
+              </div>
             </div>
           </section>
 
@@ -657,20 +729,45 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
 
         <Modal
           open={Boolean(totpSecret)}
-          title="Set Up Authenticator 2FA"
-          onClose={() => setTotpSecret(null)}
+          title="Scan QR Code to Enable 2FA"
+          onClose={() => { setTotpSecret(null); setOtpauthUrl(null); }}
           footer={
             <>
-              <button type="button" className="btn" onClick={() => setTotpSecret(null)}>Cancel</button>
+              <button type="button" className="btn" onClick={() => { setTotpSecret(null); setOtpauthUrl(null); }}>Cancel</button>
               <button type="submit" form="totp-enable-form" className="btn btn-primary">Verify &amp; Enable</button>
             </>
           }
         >
-          <p style={{ margin: 0, fontSize: 12.5 }}>
-            Add this secret to Google Authenticator, Bitwarden, Authy, or 1Password:
+          <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+            Scan this QR code with Google Authenticator, Bitwarden, Authy, 1Password, or any TOTP app:
           </p>
-          <div className="input mono" style={{ wordBreak: 'break-all' }}>{totpSecret}</div>
-          {otpauthUrl && <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', wordBreak: 'break-all' }}>{otpauthUrl}</div>}
+          {otpauthUrl && (
+            <div
+              style={{
+                background: '#ffffff',
+                padding: 16,
+                borderRadius: 12,
+                alignSelf: 'center',
+                display: 'inline-flex',
+                boxShadow: '0 1px 4px rgba(0,0,0,0.12)',
+              }}
+            >
+              <QRCodeSVG value={otpauthUrl} size={188} level="M" includeMargin />
+            </div>
+          )}
+          <details style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            <summary style={{ cursor: 'pointer' }}>Can&apos;t scan? Enter setup key manually</summary>
+            <div style={{ display: 'flex', gap: 8, marginTop: 8, alignItems: 'center' }}>
+              <div className="input mono" style={{ flex: 1, wordBreak: 'break-all' }}>{totpSecret}</div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => totpSecret && copyWithAutoClear(totpSecret, '2FA setup key')}
+              >
+                <Copy size={13} /> Copy
+              </button>
+            </div>
+          </details>
           <form id="totp-enable-form" onSubmit={handleEnable2fa}>
             <div className="field">
               <label htmlFor="totp-verify">6-Digit Verification Code</label>
@@ -759,6 +856,179 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
     );
   }
 
+  const authCard = (
+    <div className="settings-stack" style={{ width: '100%', maxWidth: 460 }}>
+      {challengeId ? (
+        <section className="settings-section">
+          <h2>Two-Factor Verification</h2>
+          <form onSubmit={handleVerify2fa} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="field">
+              <label htmlFor="otp-in">6-Digit Code or Backup Code</label>
+              <input
+                id="otp-in"
+                name="otp"
+                className="input mono"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                value={otpCode}
+                onChange={(e) => setOtpCode(e.target.value)}
+                required
+                autoFocus
+              />
+            </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={trustDevice30Days}
+                onChange={(e) => setTrustDevice30Days(e.target.checked)}
+              />
+              <span>Skip 2FA on this device for 30 days</span>
+            </label>
+            <button type="submit" className="btn btn-primary" disabled={busy}>Verify &amp; Sign In</button>
+            <button type="button" className="btn btn-ghost" onClick={() => setChallengeId(null)}>Back</button>
+          </form>
+        </section>
+      ) : (
+        <section className="settings-section">
+          <div className="segmented" style={{ alignSelf: 'flex-start' }}>
+            <button type="button" className={authTab === 'login' ? 'active' : ''} onClick={() => setAuthTab('login')}>Sign In</button>
+            <button type="button" className={authTab === 'register' ? 'active' : ''} onClick={() => setAuthTab('register')}>Create Account</button>
+            <button type="button" className={authTab === 'forgot' ? 'active' : ''} onClick={() => setAuthTab('forgot')}>Forgot</button>
+            <button type="button" className={authTab === 'reset' ? 'active' : ''} onClick={() => setAuthTab('reset')}>Reset</button>
+          </div>
+
+          {authTab === 'login' && (
+            <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="field">
+                <label htmlFor="login-email">Email</label>
+                <input id="login-email" name="email" type="email" className="input" autoComplete="username" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required />
+              </div>
+              <div className="field">
+                <label htmlFor="login-password">Password</label>
+                <div className="input-with-btn">
+                  <input id="login-password" name="password" type={showPass ? 'text' : 'password'} className="input" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+                  <button type="button" className="btn btn-icon" aria-label="Show password" onClick={() => setShowPass((v) => !v)}>
+                    {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
+              </div>
+              <button type="submit" className="btn btn-primary" disabled={busy}>Sign In</button>
+            </form>
+          )}
+
+          {authTab === 'register' && (
+            <form onSubmit={handleRegister} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="field">
+                <label htmlFor="reg-email">Email</label>
+                <input id="reg-email" name="email" type="email" className="input" autoComplete="username" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required />
+              </div>
+              <div className="field">
+                <label htmlFor="reg-password">New Password (10+ chars)</label>
+                <div className="input-with-btn">
+                  <input id="reg-password" name="new-password" type={showPass ? 'text' : 'password'} className="input" autoComplete="new-password" minLength={10} value={password} onChange={(e) => setPassword(e.target.value)} required />
+                  <button type="button" className="btn btn-icon" aria-label="Show password" onClick={() => setShowPass((v) => !v)}>
+                    {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
+              </div>
+              <div className="field">
+                <label>Encryption &amp; Recovery Mode</label>
+                <div className="segmented">
+                  <button type="button" className={regMode === 'easy_recovery' ? 'active' : ''} onClick={() => setRegMode('easy_recovery')}>
+                    Easy Recovery (Default)
+                  </button>
+                  <button type="button" className={regMode === 'zero_knowledge' ? 'active' : ''} onClick={() => setRegMode('zero_knowledge')}>
+                    Zero-Knowledge
+                  </button>
+                </div>
+              </div>
+              {regMode === 'easy_recovery' ? (
+                <div className="alert alert-warning">
+                  <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>Upfront Notice:</strong> Easy Recovery wraps your vault DEK with an isolated server
+                    recovery key so password resets keep 100% of backups. You can switch to strict Zero-Knowledge
+                    anytime.
+                  </span>
+                </div>
+              ) : (
+                <div className="alert alert-success">
+                  <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
+                  <span>Zero-Knowledge stores zero recovery keys on the server. Save your Recovery Key safely!</span>
+                </div>
+              )}
+              <button type="submit" className="btn btn-primary" disabled={busy}>Create Account</button>
+            </form>
+          )}
+
+          {authTab === 'forgot' && (
+            <form onSubmit={handleForgot} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="field">
+                <label htmlFor="fp-email">Registered Email</label>
+                <input id="fp-email" type="email" className="input" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required />
+              </div>
+              <button type="submit" className="btn btn-primary" disabled={busy}>Send Reset Link</button>
+            </form>
+          )}
+
+          {authTab === 'reset' && (
+            <form onSubmit={handleResetPassword} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="field">
+                <label htmlFor="rst-tok">Reset Token</label>
+                <input id="rst-tok" className="input mono" value={resetToken} onChange={(e) => setResetToken(e.target.value)} required />
+              </div>
+              <div className="field">
+                <label htmlFor="rst-pwd">New Password (10+ chars)</label>
+                <input id="rst-pwd" type="password" className="input" autoComplete="new-password" minLength={10} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required />
+              </div>
+              <button type="submit" className="btn btn-primary" disabled={busy}>Reset Password</button>
+            </form>
+          )}
+
+          {onContinueOffline && (
+            <button type="button" className="btn btn-ghost" onClick={onContinueOffline}>
+              Continue Offline (Local Only)
+            </button>
+          )}
+
+          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <a href={transport.isDesktop ? `${apiBase}/privacy` : '/privacy'} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Privacy Policy</a>
+            <a href={transport.isDesktop ? `${apiBase}/eula` : '/eula'} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>EULA</a>
+            <a href={transport.isDesktop ? `${apiBase}/tnc` : '/tnc'} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Terms</a>
+            <a href={transport.isDesktop ? `${apiBase}/account/delete` : '/account/delete'} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Deletion Info</a>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+
+  if (fullScreenGate) {
+    return (
+      <div
+        style={{
+          height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 24,
+          background: 'var(--bg-canvas)',
+          overflowY: 'auto',
+          gap: 16,
+        }}
+      >
+        <div className="brand" style={{ fontSize: 20 }}>
+          <img src="/favicon.svg" alt="" className="brand-mark" style={{ width: 32, height: 32 }} />
+          <span>EasySSH</span>
+        </div>
+        <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)', textAlign: 'center', maxWidth: 420 }}>
+          Sign in to stay connected across sessions, sync encrypted backups, and unlock the SSH workspace.
+        </p>
+        {authCard}
+      </div>
+    );
+  }
+
   return (
     <div className="page-scroll">
       <div className="page-header">
@@ -771,134 +1041,7 @@ export function AccountView({ prefs, onToast, onVaultRestored }: AccountViewProp
       </div>
 
       <div className="settings-stack" style={{ maxWidth: 520 }}>
-        {challengeId ? (
-          <section className="settings-section">
-            <h2>Two-Factor Challenge</h2>
-            <form onSubmit={handleVerify2fa} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div className="field">
-                <label htmlFor="otp-in">6-Digit Code or Backup Code</label>
-                <input
-                  id="otp-in"
-                  name="otp"
-                  className="input mono"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  value={otpCode}
-                  onChange={(e) => setOtpCode(e.target.value)}
-                  required
-                  autoFocus
-                />
-              </div>
-              <button type="submit" className="btn btn-primary" disabled={busy}>Verify &amp; Sign In</button>
-              <button type="button" className="btn btn-ghost" onClick={() => setChallengeId(null)}>Back</button>
-            </form>
-          </section>
-        ) : (
-          <section className="settings-section">
-            <div className="segmented" style={{ alignSelf: 'flex-start' }}>
-              <button type="button" className={authTab === 'login' ? 'active' : ''} onClick={() => setAuthTab('login')}>Sign In</button>
-              <button type="button" className={authTab === 'register' ? 'active' : ''} onClick={() => setAuthTab('register')}>Create Account</button>
-              <button type="button" className={authTab === 'forgot' ? 'active' : ''} onClick={() => setAuthTab('forgot')}>Forgot</button>
-              <button type="button" className={authTab === 'reset' ? 'active' : ''} onClick={() => setAuthTab('reset')}>Reset</button>
-            </div>
-
-            {authTab === 'login' && (
-              <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div className="field">
-                  <label htmlFor="login-email">Email</label>
-                  <input id="login-email" name="email" type="email" className="input" autoComplete="username" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required />
-                </div>
-                <div className="field">
-                  <label htmlFor="login-password">Password</label>
-                  <div className="input-with-btn">
-                    <input id="login-password" name="password" type={showPass ? 'text' : 'password'} className="input" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
-                    <button type="button" className="btn btn-icon" aria-label="Show password" onClick={() => setShowPass((v) => !v)}>
-                      {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
-                    </button>
-                  </div>
-                </div>
-                <button type="submit" className="btn btn-primary" disabled={busy}>Sign In</button>
-              </form>
-            )}
-
-            {authTab === 'register' && (
-              <form onSubmit={handleRegister} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div className="field">
-                  <label htmlFor="reg-email">Email</label>
-                  <input id="reg-email" name="email" type="email" className="input" autoComplete="username" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} required />
-                </div>
-                <div className="field">
-                  <label htmlFor="reg-password">New Password (10+ chars)</label>
-                  <div className="input-with-btn">
-                    <input id="reg-password" name="new-password" type={showPass ? 'text' : 'password'} className="input" autoComplete="new-password" minLength={10} value={password} onChange={(e) => setPassword(e.target.value)} required />
-                    <button type="button" className="btn btn-icon" aria-label="Show password" onClick={() => setShowPass((v) => !v)}>
-                      {showPass ? <EyeOff size={15} /> : <Eye size={15} />}
-                    </button>
-                  </div>
-                </div>
-                <div className="field">
-                  <label>Encryption &amp; Recovery Mode</label>
-                  <div className="segmented">
-                    <button type="button" className={regMode === 'easy_recovery' ? 'active' : ''} onClick={() => setRegMode('easy_recovery')}>
-                      Easy Recovery (Default)
-                    </button>
-                    <button type="button" className={regMode === 'zero_knowledge' ? 'active' : ''} onClick={() => setRegMode('zero_knowledge')}>
-                      Zero-Knowledge
-                    </button>
-                  </div>
-                </div>
-                {regMode === 'easy_recovery' ? (
-                  <div className="alert alert-warning">
-                    <AlertTriangle size={16} style={{ flexShrink: 0 }} />
-                    <span>
-                      <strong>Upfront Notice:</strong> Easy Recovery wraps your vault DEK with an isolated server
-                      recovery key so password resets keep 100% of backups. You can switch to strict Zero-Knowledge
-                      anytime.
-                    </span>
-                  </div>
-                ) : (
-                  <div className="alert alert-success">
-                    <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
-                    <span>Zero-Knowledge stores zero recovery keys on the server. Save your Recovery Key safely!</span>
-                  </div>
-                )}
-                <button type="submit" className="btn btn-primary" disabled={busy}>Create Account</button>
-              </form>
-            )}
-
-            {authTab === 'forgot' && (
-              <form onSubmit={handleForgot} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div className="field">
-                  <label htmlFor="fp-email">Registered Email</label>
-                  <input id="fp-email" type="email" className="input" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required />
-                </div>
-                <button type="submit" className="btn btn-primary" disabled={busy}>Send Reset Link</button>
-              </form>
-            )}
-
-            {authTab === 'reset' && (
-              <form onSubmit={handleResetPassword} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div className="field">
-                  <label htmlFor="rst-tok">Reset Token</label>
-                  <input id="rst-tok" className="input mono" value={resetToken} onChange={(e) => setResetToken(e.target.value)} required />
-                </div>
-                <div className="field">
-                  <label htmlFor="rst-pwd">New Password (10+ chars)</label>
-                  <input id="rst-pwd" type="password" className="input" autoComplete="new-password" minLength={10} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required />
-                </div>
-                <button type="submit" className="btn btn-primary" disabled={busy}>Reset Password</button>
-              </form>
-            )}
-
-            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-              <a href="/privacy" style={{ color: 'var(--accent)' }}>Privacy Policy</a>
-              <a href="/eula" style={{ color: 'var(--accent)' }}>EULA</a>
-              <a href="/tnc" style={{ color: 'var(--accent)' }}>Terms</a>
-              <a href="/account/delete" style={{ color: 'var(--accent)' }}>Deletion Info</a>
-            </div>
-          </section>
-        )}
-
+        {authCard}
         {offlineBackupCard}
       </div>
     </div>

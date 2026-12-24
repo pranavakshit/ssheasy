@@ -12,12 +12,72 @@ export interface AuthState {
   user: AccountUser | null;
 }
 
+interface TauriTokens {
+  refreshToken?: string | null;
+  trustedDeviceToken?: string | null;
+}
+
 const AUTH_CHANNEL = 'easyssh_auth';
 
-// Strictly in-memory ONLY — never persisted to localStorage, sessionStorage, or IndexedDB.
+// Access token stays strictly in RAM ONLY — never written to localStorage/IndexedDB.
+// On Web, refreshToken & trustedDeviceToken live ONLY in HttpOnly SameSite=Strict Secure cookies.
+// On Desktop (Tauri), refreshToken & trustedDeviceToken are encrypted via Windows DPAPI in Rust.
 let state: AuthState = { accessToken: null, user: null };
 const listeners = new Set<(s: AuthState) => void>();
 let channel: BroadcastChannel | null = null;
+let refreshInFlight: Promise<boolean> | null = null;
+
+function isDesktopTauri(): boolean {
+  return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
+}
+
+export function clientHeaderValue(): string {
+  return isDesktopTauri() ? 'easyssh-desktop/1.1' : 'easyssh-ui/1.1';
+}
+
+async function desktopGetTokens(): Promise<TauriTokens> {
+  if (!isDesktopTauri()) return {};
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<TauriTokens>('auth_get_tokens');
+  } catch {
+    return {};
+  }
+}
+
+export async function getDesktopRefreshToken(): Promise<string | null> {
+  const t = await desktopGetTokens();
+  return t.refreshToken ?? null;
+}
+
+export async function getDesktopTrusted2faToken(): Promise<string | null> {
+  const t = await desktopGetTokens();
+  return t.trustedDeviceToken ?? null;
+}
+
+export async function persistNativeAuthTokens(
+  refreshToken?: string | null,
+  trustedDeviceToken?: string | null,
+): Promise<void> {
+  if (!isDesktopTauri()) return;
+  if (refreshToken == null && trustedDeviceToken == null) return;
+  try {
+    await window.__TAURI_INTERNALS__!.invoke('auth_save_tokens', {
+      refreshToken: refreshToken ?? null,
+      trustedDeviceToken: trustedDeviceToken ?? null,
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function clearNativeAuthTokens(clearTrusted2fa = false): Promise<void> {
+  if (!isDesktopTauri()) return;
+  try {
+    await window.__TAURI_INTERNALS__!.invoke('auth_clear_tokens', { clearTrusted2fa });
+  } catch {
+    // non-fatal
+  }
+}
 
 function ensureChannel(): BroadcastChannel | null {
   if (typeof BroadcastChannel === 'undefined') return null;
@@ -99,7 +159,7 @@ export async function apiFetch(
 ): Promise<Response> {
   const headers = new Headers(init.headers);
   if (!headers.has('X-EasySSH-Client')) {
-    headers.set('X-EasySSH-Client', 'easyssh-ui/1.1');
+    headers.set('X-EasySSH-Client', clientHeaderValue());
   }
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -122,20 +182,45 @@ export async function apiFetch(
 }
 
 export async function tryRefreshSession(apiBase: string): Promise<boolean> {
-  try {
-    const resp = await fetch(`${apiBase}/v1/auth/refresh`, {
-      method: 'POST',
-      headers: { 'X-EasySSH-Client': 'easyssh-ui/1.1' },
-      credentials: 'include',
-    });
-    if (!resp.ok) return false;
-    const data = await resp.json();
-    if (data?.accessToken && data?.user) {
-      setAuthState({ accessToken: data.accessToken, user: data.user });
-      return true;
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    try {
+      const desktop = isDesktopTauri();
+      const stored = desktop ? await desktopGetTokens() : {};
+      if (desktop && !stored.refreshToken) {
+        return false;
+      }
+      const resp = await fetch(`${apiBase}/v1/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-EasySSH-Client': clientHeaderValue(),
+        },
+        credentials: 'include',
+        body: desktop
+          ? JSON.stringify({ refreshToken: stored.refreshToken, deviceLabel: 'EasySSH Windows' })
+          : undefined,
+      });
+      if (!resp.ok) {
+        if (desktop && resp.status === 401) {
+          await clearNativeAuthTokens(false);
+        }
+        return false;
+      }
+      const data = await resp.json();
+      if (data?.accessToken && data?.user) {
+        if (desktop && data.refreshToken) {
+          await persistNativeAuthTokens(data.refreshToken, null);
+        }
+        setAuthState({ accessToken: data.accessToken, user: data.user });
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      refreshInFlight = null;
     }
-    return false;
-  } catch {
-    return false;
-  }
+  })();
+  return refreshInFlight;
 }
