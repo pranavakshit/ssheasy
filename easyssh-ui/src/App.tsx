@@ -54,6 +54,24 @@ interface Toast {
   kind: 'info' | 'success' | 'error';
 }
 
+const RECONNECT_DELAYS_SECS = [1, 2, 4, 8, 16, 32] as const;
+
+function isNonRetryableError(msg?: string | null, hostKeyPrompt?: unknown): boolean {
+  if (hostKeyPrompt) return true;
+  if (!msg) return false;
+  return /auth(entication)?\s*(rejected|failed)|permission denied|invalid\s+(email|password|credentials|passphrase)|wrong\s+passphrase|ssrf|blocked by|host key mismatch|unauthorized/i.test(
+    msg,
+  );
+}
+
+function cleanExitReason(reason?: string): string {
+  const r = (reason ?? '').trim();
+  if (!r || r.toLowerCase() === 'disconnected') {
+    return 'Connection closed unexpectedly';
+  }
+  return r;
+}
+
 export function App() {
   const transport = getTransport();
   const [section, setSection] = useState<NavSection>(() => {
@@ -73,8 +91,40 @@ export function App() {
 
   const [tabs, setTabs] = useState<TerminalTabSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const tabsRef = useRef<TerminalTabSession[]>([]);
+  const activeSessionIdRef = useRef<string | null>(null);
   const writersRef = useRef<Map<string, (data: string) => void>>(new Map());
   const pendingBufRef = useRef<Map<string, string[]>>(new Map());
+  const sessionToTabRef = useRef<Map<string, string>>(new Map());
+  const reconnectTimersRef = useRef<Map<string, { timeout: number; tick: number }>>(new Map());
+
+  useEffect(() => {
+    tabsRef.current = tabs;
+  }, [tabs]);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+
+  const clearReconnectTimer = useCallback((tabId: string) => {
+    const entry = reconnectTimersRef.current.get(tabId);
+    if (entry) {
+      window.clearTimeout(entry.timeout);
+      window.clearInterval(entry.tick);
+      reconnectTimersRef.current.delete(tabId);
+    }
+  }, []);
+
+  const writeSystemLine = useCallback((tabId: string, text: string) => {
+    const writer = writersRef.current.get(tabId);
+    if (writer) {
+      writer(text);
+    } else {
+      const buf = pendingBufRef.current.get(tabId) ?? [];
+      buf.push(text);
+      pendingBufRef.current.set(tabId, buf);
+    }
+  }, []);
 
   const pushToast = useCallback((message: string, kind: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.random();
@@ -110,16 +160,151 @@ export function App() {
     let unData: (() => void) | null = null;
     let unExit: (() => void) | null = null;
 
+    const attemptReconnect = (tabId: string, attemptIdx: number, manual = false) => {
+      clearReconnectTimer(tabId);
+      const tab = tabsRef.current.find((t) => t.tabId === tabId);
+      if (!tab) return;
+
+      if (!manual && attemptIdx >= RECONNECT_DELAYS_SECS.length) {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.tabId === tabId
+              ? { ...t, reconnecting: false, reconnectExhausted: true, reconnectNextInSecs: undefined }
+              : t,
+          ),
+        );
+        return;
+      }
+
+      const runNow = async () => {
+        clearReconnectTimer(tabId);
+        const curTab = tabsRef.current.find((t) => t.tabId === tabId);
+        if (!curTab) return;
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.tabId === tabId
+              ? { ...t, reconnecting: true, reconnectAttempt: manual ? 1 : attemptIdx + 1, reconnectNextInSecs: 0 }
+              : t,
+          ),
+        );
+        try {
+          const res = await transport.openSession(curTab.profile.id, 100, 30, false);
+          if (!tabsRef.current.some((t) => t.tabId === tabId)) {
+            if (res.sessionId) transport.closeSession(res.sessionId).catch(() => {});
+            return;
+          }
+          if (res.success && res.sessionId) {
+            const oldSid = curTab.sessionId;
+            sessionToTabRef.current.delete(oldSid);
+            sessionToTabRef.current.set(res.sessionId, tabId);
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.tabId === tabId
+                  ? {
+                      ...t,
+                      sessionId: res.sessionId!,
+                      rttMs: res.rttMs,
+                      connected: true,
+                      exitReason: undefined,
+                      reconnecting: false,
+                      reconnectAttempt: 0,
+                      reconnectNextInSecs: undefined,
+                      reconnectExhausted: false,
+                      reconnectCancelled: false,
+                    }
+                  : t,
+              ),
+            );
+            if (activeSessionIdRef.current === oldSid) {
+              setActiveSessionId(res.sessionId);
+            }
+            const label = manual
+              ? `\r\n\x1b[32m[EasySSH] Reconnected to ${curTab.profile.name}\x1b[0m\r\n`
+              : `\r\n\x1b[32m[EasySSH] Reconnected (attempt ${attemptIdx + 1}/${RECONNECT_DELAYS_SECS.length})\x1b[0m\r\n`;
+            writeSystemLine(tabId, label);
+            return;
+          }
+          const errMsg = cleanExitReason(res.error ?? undefined);
+          if (isNonRetryableError(res.error, res.hostKeyPrompt)) {
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.tabId === tabId
+                  ? { ...t, exitReason: errMsg, reconnecting: false, reconnectNextInSecs: undefined, reconnectCancelled: true }
+                  : t,
+              ),
+            );
+            return;
+          }
+          setTabs((prev) => prev.map((t) => (t.tabId === tabId ? { ...t, exitReason: errMsg } : t)));
+          if (!manual) {
+            attemptReconnect(tabId, attemptIdx + 1, false);
+          } else {
+            setTabs((prev) =>
+              prev.map((t) => (t.tabId === tabId ? { ...t, reconnecting: false, reconnectNextInSecs: undefined } : t)),
+            );
+          }
+        } catch (err) {
+          const msg = cleanExitReason(err instanceof Error ? err.message : String(err));
+          if (isNonRetryableError(msg)) {
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.tabId === tabId
+                  ? { ...t, exitReason: msg, reconnecting: false, reconnectCancelled: true, reconnectNextInSecs: undefined }
+                  : t,
+              ),
+            );
+            return;
+          }
+          setTabs((prev) => prev.map((t) => (t.tabId === tabId ? { ...t, exitReason: msg } : t)));
+          if (!manual) {
+            attemptReconnect(tabId, attemptIdx + 1, false);
+          } else {
+            setTabs((prev) =>
+              prev.map((t) => (t.tabId === tabId ? { ...t, reconnecting: false, reconnectNextInSecs: undefined } : t)),
+            );
+          }
+        }
+      };
+
+      if (manual) {
+        void runNow();
+        return;
+      }
+
+      const delaySecs = RECONNECT_DELAYS_SECS[attemptIdx];
+      let remaining: number = delaySecs;
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.tabId === tabId
+            ? {
+                ...t,
+                reconnecting: true,
+                reconnectAttempt: attemptIdx + 1,
+                reconnectNextInSecs: remaining,
+                reconnectExhausted: false,
+                reconnectCancelled: false,
+              }
+            : t,
+        ),
+      );
+      const tick = window.setInterval(() => {
+        remaining = Math.max(0, remaining - 1);
+        setTabs((prev) =>
+          prev.map((t) => (t.tabId === tabId ? { ...t, reconnectNextInSecs: remaining } : t)),
+        );
+      }, 1000);
+      const timeout = window.setTimeout(() => {
+        void runNow();
+      }, delaySecs * 1000);
+      reconnectTimersRef.current.set(tabId, { timeout, tick });
+    };
+
+    (window as unknown as { __easysshReconnect?: typeof attemptReconnect }).__easysshReconnect = attemptReconnect;
+
     transport
       .onTerminalData((sessionId, data) => {
-        const writer = writersRef.current.get(sessionId);
-        if (writer) {
-          writer(data);
-        } else {
-          const buf = pendingBufRef.current.get(sessionId) ?? [];
-          buf.push(data);
-          pendingBufRef.current.set(sessionId, buf);
-        }
+        const tabId = sessionToTabRef.current.get(sessionId) ?? sessionId;
+        writeSystemLine(tabId, data);
       })
       .then((fn) => {
         unData = fn;
@@ -127,9 +312,17 @@ export function App() {
 
     transport
       .onTerminalExit((sessionId, reason) => {
+        const tabId = sessionToTabRef.current.get(sessionId);
+        if (!tabId) return;
+        const specific = cleanExitReason(reason);
         setTabs((prev) =>
-          prev.map((t) => (t.sessionId === sessionId ? { ...t, connected: false, exitReason: reason } : t)),
+          prev.map((t) =>
+            t.tabId === tabId
+              ? { ...t, connected: false, exitReason: specific, reconnecting: true, reconnectAttempt: 0 }
+              : t,
+          ),
         );
+        attemptReconnect(tabId, 0, false);
       })
       .then((fn) => {
         unExit = fn;
@@ -139,19 +332,20 @@ export function App() {
       unsubTheme();
       unData?.();
       unExit?.();
+      for (const id of reconnectTimersRef.current.keys()) clearReconnectTimer(id);
     };
-  }, [refresh, pushToast, transport]);
+  }, [refresh, pushToast, transport, clearReconnectTimer, writeSystemLine]);
 
-  const registerWriter = useCallback((sessionId: string, fn: ((data: string) => void) | null) => {
+  const registerWriter = useCallback((tabId: string, fn: ((data: string) => void) | null) => {
     if (fn) {
-      writersRef.current.set(sessionId, fn);
-      const pending = pendingBufRef.current.get(sessionId);
+      writersRef.current.set(tabId, fn);
+      const pending = pendingBufRef.current.get(tabId);
       if (pending && pending.length > 0) {
         for (const chunk of pending) fn(chunk);
-        pendingBufRef.current.delete(sessionId);
+        pendingBufRef.current.delete(tabId);
       }
     } else {
-      writersRef.current.delete(sessionId);
+      writersRef.current.delete(tabId);
     }
   }, []);
 
@@ -159,7 +353,10 @@ export function App() {
     async (profile: ConnectionProfile, trustHostKey = false): Promise<OpenSessionResult> => {
       const res = await transport.openSession(profile.id, 100, 30, trustHostKey);
       if (res.success && res.sessionId) {
+        const tabId = crypto.randomUUID();
+        sessionToTabRef.current.set(res.sessionId, tabId);
         const tab: TerminalTabSession = {
+          tabId,
           sessionId: res.sessionId,
           profile,
           rttMs: res.rttMs,
@@ -176,11 +373,35 @@ export function App() {
     [transport, refresh, pushToast],
   );
 
+  const handleReconnectTab = useCallback((tabId: string) => {
+    const fn = (window as unknown as { __easysshReconnect?: (id: string, i: number, m?: boolean) => void }).__easysshReconnect;
+    fn?.(tabId, 0, true);
+  }, []);
+
+  const handleCancelReconnect = useCallback(
+    (tabId: string) => {
+      clearReconnectTimer(tabId);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.tabId === tabId
+            ? { ...t, reconnecting: false, reconnectCancelled: true, reconnectNextInSecs: undefined }
+            : t,
+        ),
+      );
+    },
+    [clearReconnectTimer],
+  );
+
   const handleCloseTab = useCallback(
     async (sessionId: string) => {
+      const tabId = sessionToTabRef.current.get(sessionId) ?? tabsRef.current.find((t) => t.sessionId === sessionId)?.tabId;
+      if (tabId) {
+        clearReconnectTimer(tabId);
+        writersRef.current.delete(tabId);
+        pendingBufRef.current.delete(tabId);
+      }
+      sessionToTabRef.current.delete(sessionId);
       await transport.closeSession(sessionId).catch(() => {});
-      writersRef.current.delete(sessionId);
-      pendingBufRef.current.delete(sessionId);
       setTabs((prev) => {
         const next = prev.filter((t) => t.sessionId !== sessionId);
         if (activeSessionId === sessionId) {
@@ -189,7 +410,7 @@ export function App() {
         return next;
       });
     },
-    [transport, activeSessionId],
+    [transport, activeSessionId, clearReconnectTimer],
   );
 
   const handleThemeChange = useCallback(
@@ -387,6 +608,8 @@ export function App() {
             sftpPollSecs={prefs.sftpPollSecs}
             onSelectTab={setActiveSessionId}
             onCloseTab={handleCloseTab}
+            onReconnectTab={handleReconnectTab}
+            onCancelReconnect={handleCancelReconnect}
             onOpenProfile={(p) => {
               handleOpenTerminal(p, false).then((res) => {
                 if (!res.success) {

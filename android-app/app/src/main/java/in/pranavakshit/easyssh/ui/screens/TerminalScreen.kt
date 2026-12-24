@@ -66,6 +66,12 @@ private fun resolveTermColor(code: Int, palette: List<Color>, defaultColor: Colo
 @Composable
 fun TerminalScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
     val activeProfile by viewModel.activeProfile.collectAsState()
+    val isConnected by viewModel.isConnected.collectAsState()
+    val exitReason by viewModel.exitReason.collectAsState()
+    val isReconnecting by viewModel.isReconnecting.collectAsState()
+    val reconnectAttempt by viewModel.reconnectAttempt.collectAsState()
+    val reconnectNextInSecs by viewModel.reconnectNextInSecs.collectAsState()
+    val reconnectExhausted by viewModel.reconnectExhausted.collectAsState()
     val rttMs by viewModel.rttMs.collectAsState()
     val version by viewModel.terminalVersion.collectAsState()
     val extra = LocalEasySSHColors.current
@@ -155,6 +161,51 @@ fun TerminalScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                 .background(extra.terminalBg),
         ) {
             // Hidden direct IME bridge streaming character-by-character (Tab, Backspace, Enter, letters)
+            if (!isConnected) {
+                Surface(
+                    color = if (isReconnecting) extra.warning.copy(alpha = 0.16f) else extra.danger.copy(alpha = 0.16f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        val headline = if (isReconnecting) "Reconnecting" else "Disconnected"
+                        val suffix = when {
+                            isReconnecting && reconnectAttempt > 0 && (reconnectNextInSecs ?: 0) > 0 ->
+                                " (attempt $reconnectAttempt/6 in ${reconnectNextInSecs}s)"
+                            isReconnecting && reconnectAttempt > 0 ->
+                                " (attempt $reconnectAttempt/6…)"
+                            reconnectExhausted ->
+                                " (auto-reconnect stopped after 6 attempts)"
+                            else -> ""
+                        }
+                        val detail = exitReason?.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""
+                        Text(
+                            text = "$headline$detail$suffix",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isReconnecting) extra.warning else extra.danger,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (isReconnecting) {
+                                OutlinedButton(
+                                    onClick = { viewModel.cancelReconnect() },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                ) { Text("Cancel", style = MaterialTheme.typography.labelSmall) }
+                            }
+                            Button(
+                                onClick = { viewModel.reconnectNow() },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            ) { Text("Reconnect Now", style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                }
+            }
             BasicTextField(
                 value = imeSeed,
                 onValueChange = { next ->

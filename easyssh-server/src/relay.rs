@@ -417,15 +417,30 @@ pub async fn handle_relay_socket(
     let _ = out_tx.send(ServerFrame::Ready { fingerprint: fp_out }).await;
 
     let shared_handle = Arc::new(tokio::sync::Mutex::new(handle));
+    let close_reason: String;
     loop {
         tokio::select! {
             maybe_msg = ch.wait() => {
                 match maybe_msg {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                         let text = String::from_utf8_lossy(&data).to_string();
-                        if out_tx.send(ServerFrame::Data { data: text }).await.is_err() { break; }
+                        if out_tx.send(ServerFrame::Data { data: text }).await.is_err() {
+                            close_reason = "WebSocket write failed".into();
+                            break;
+                        }
                     }
-                    Some(ChannelMsg::Close) | Some(ChannelMsg::Eof) | None => break,
+                    Some(ChannelMsg::Eof) => {
+                        close_reason = "Remote shell closed (EOF)".into();
+                        break;
+                    }
+                    Some(ChannelMsg::Close) => {
+                        close_reason = "SSH channel closed by remote host (service restart or logout)".into();
+                        break;
+                    }
+                    None => {
+                        close_reason = "SSH connection dropped by remote host".into();
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -477,11 +492,21 @@ pub async fn handle_relay_socket(
                             Ok(ClientFrame::SftpDownloadBytes { req_id, remote_path }) => {
                                 spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::DownloadBytes { remote_path });
                             }
-                            Ok(ClientFrame::Close) => break,
+                            Ok(ClientFrame::Close) => {
+                                close_reason = "Closed by user".into();
+                                break;
+                            }
                             _ => {}
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) => {
+                        close_reason = "WebSocket closed by client".into();
+                        break;
+                    }
+                    None => {
+                        close_reason = "WebSocket connection lost".into();
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -491,7 +516,7 @@ pub async fn handle_relay_socket(
     let _ = ch.close().await;
     let guard = shared_handle.lock().await;
     let _ = guard.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-    let _ = out_tx.send(ServerFrame::Closed { reason: "Disconnected".into() }).await;
+    let _ = out_tx.send(ServerFrame::Closed { reason: close_reason }).await;
     drop(out_tx);
     let _ = send_task.await;
 }

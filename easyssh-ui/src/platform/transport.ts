@@ -554,16 +554,28 @@ function createWebTransport(): EasySshTransport {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         window.clearTimeout(timer);
         if (!settled) {
-          failOpen('Connection closed before SSH session was ready.');
+          failOpen(
+            ev.code === 1006
+              ? 'Connection dropped before SSH session was ready (proxy/network error).'
+              : `Connection closed before SSH session was ready (code ${ev.code}).`,
+          );
           return;
         }
         if (!conn.closed) {
           conn.closed = true;
           conns.delete(sessionId);
-          for (const cb of exitListeners) cb(sessionId, 'Disconnected');
+          const specific =
+            ev.code === 1006
+              ? 'WebSocket dropped abnormally (proxy/nginx restart or network drop)'
+              : ev.code === 1001
+                ? 'Relay server is restarting (code 1001)'
+                : ev.code === 1011
+                  ? 'Relay server encountered an error (code 1011)'
+                  : ev.reason || `Connection closed (code ${ev.code})`;
+          for (const cb of exitListeners) cb(sessionId, specific);
         }
         for (const p of conn.execPending.values()) {
           window.clearTimeout(p.timer);

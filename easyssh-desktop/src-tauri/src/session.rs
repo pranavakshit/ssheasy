@@ -220,7 +220,7 @@ impl SessionManager {
 
         let sid_task = session_id.clone();
         tokio::spawn(async move {
-            let mut exit_reason = "Session closed".to_string();
+            let exit_reason: String;
             loop {
                 tokio::select! {
                     maybe_cmd = pty_rx.recv() => {
@@ -236,7 +236,7 @@ impl SessionManager {
                             }
                             Some(PtyCommand::Close) | None => {
                                 let _ = channel.close().await;
-                                exit_reason = "Disconnected".into();
+                                exit_reason = "Closed by user".into();
                                 break;
                             }
                         }
@@ -250,7 +250,16 @@ impl SessionManager {
                                     data: text,
                                 });
                             }
-                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                            Some(ChannelMsg::Eof) => {
+                                exit_reason = "Remote shell closed (EOF)".into();
+                                break;
+                            }
+                            Some(ChannelMsg::Close) => {
+                                exit_reason = "SSH channel closed by remote host (service restart or logout)".into();
+                                break;
+                            }
+                            None => {
+                                exit_reason = "SSH connection dropped by remote host".into();
                                 break;
                             }
                             _ => {}

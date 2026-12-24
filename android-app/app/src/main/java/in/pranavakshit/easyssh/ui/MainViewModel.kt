@@ -64,6 +64,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _connectionError = MutableStateFlow<String?>(null)
     val connectionError = _connectionError.asStateFlow()
 
+    private val _exitReason = MutableStateFlow<String?>(null)
+    val exitReason = _exitReason.asStateFlow()
+
+    private val _isReconnecting = MutableStateFlow(false)
+    val isReconnecting = _isReconnecting.asStateFlow()
+
+    private val _reconnectAttempt = MutableStateFlow(0)
+    val reconnectAttempt = _reconnectAttempt.asStateFlow()
+
+    private val _reconnectNextInSecs = MutableStateFlow<Int?>(null)
+    val reconnectNextInSecs = _reconnectNextInSecs.asStateFlow()
+
+    private val _reconnectExhausted = MutableStateFlow(false)
+    val reconnectExhausted = _reconnectExhausted.asStateFlow()
+
+    private val reconnectDelaysSecs = listOf(1, 2, 4, 8, 16, 32)
+    private var reconnectJob: kotlinx.coroutines.Job? = null
+    @Volatile
+    private var manualDisconnect = false
+
+    private fun isNonRetryableError(msg: String?): Boolean {
+        if (msg.isNullOrBlank()) return false
+        return Regex(
+            """auth(entication)?\s*(rejected|failed)|permission denied|invalid\s+(password|credentials|passphrase)|wrong\s+passphrase|host key mismatch""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(msg)
+    }
+
     private val _currentPath = MutableStateFlow(".")
     val currentPath = _currentPath.asStateFlow()
 
@@ -193,6 +221,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connect(profile: ConnectionProfile, context: Context, onConnected: () -> Unit = {}) {
         if (_isConnecting.value) return
+        manualDisconnect = false
+        reconnectJob?.cancel()
+        _exitReason.value = null
+        _isReconnecting.value = false
+        _reconnectAttempt.value = 0
+        _reconnectNextInSecs.value = null
+        _reconnectExhausted.value = false
         viewModelScope.launch {
             _connectionError.value = null
             _isConnecting.value = true
@@ -221,7 +256,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 SessionHub.setConnected(profile, authMs)
                 runCatching { KeepAliveService.start(context, "${profile.name} (${profile.host})") }
                 loadFiles(".")
-                startTerminalSession()
+                startTerminalSession(clearBuffer = true)
                 onConnected()
                 val rtt = sshService.measureRttMs()
                 if (rtt > 0) {
@@ -240,13 +275,117 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelReconnect() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        _isReconnecting.value = false
+        _reconnectNextInSecs.value = null
+    }
+
+    fun reconnectNow() {
+        val profile = _activeProfile.value ?: return
+        reconnectJob?.cancel()
+        reconnectJob = viewModelScope.launch {
+            runReconnectAttempt(profile, attemptNum = 1, manual = true)
+        }
+    }
+
+    private fun scheduleAutoReconnect(reason: String) {
+        if (manualDisconnect) return
+        val profile = _activeProfile.value ?: return
+        _isConnected.value = false
+        _exitReason.value = reason
+        _reconnectExhausted.value = false
+        reconnectJob?.cancel()
+        reconnectJob = viewModelScope.launch {
+            for (idx in reconnectDelaysSecs.indices) {
+                if (manualDisconnect) return@launch
+                val delaySecs = reconnectDelaysSecs[idx]
+                val attemptNum = idx + 1
+                _isReconnecting.value = true
+                _reconnectAttempt.value = attemptNum
+                for (rem in delaySecs downTo 1) {
+                    if (manualDisconnect) return@launch
+                    _reconnectNextInSecs.value = rem
+                    kotlinx.coroutines.delay(1000L)
+                }
+                _reconnectNextInSecs.value = 0
+                val ok = runReconnectAttempt(profile, attemptNum = attemptNum, manual = false)
+                if (ok || manualDisconnect) return@launch
+            }
+            _isReconnecting.value = false
+            _reconnectNextInSecs.value = null
+            _reconnectExhausted.value = true
+        }
+    }
+
+    private suspend fun runReconnectAttempt(profile: ConnectionProfile, attemptNum: Int, manual: Boolean): Boolean {
+        _isReconnecting.value = true
+        _reconnectAttempt.value = attemptNum
+        val tmpKeyFile: File? = if (profile.authMethod == AuthMethod.PRIVATE_KEY && profile.keyId != null) {
+            keyManager.writeTempKeyFile(profile.keyId)
+        } else null
+        val resolved = if (tmpKeyFile != null) profile.copy(keyFilePath = tmpKeyFile.absolutePath) else profile
+        return try {
+            val authMs = sshService.connect(
+                profile = resolved,
+                context = getApplication(),
+                knownHosts = knownHosts,
+                onProgress = { steps -> _handshakeSteps.value = steps },
+                onHostKeyPrompt = { result ->
+                    if (result is HostKeyVerificationResult.Changed || !manual) false else {
+                        val deferred = CompletableDeferred<Boolean>()
+                        hostKeyDecision = deferred
+                        _hostKeyPrompt.value = result
+                        deferred.await()
+                    }
+                }
+            )
+            _rttMs.value = authMs
+            _isConnected.value = true
+            _exitReason.value = null
+            _isReconnecting.value = false
+            _reconnectAttempt.value = 0
+            _reconnectNextInSecs.value = null
+            _reconnectExhausted.value = false
+            SessionHub.setConnected(profile, authMs)
+            startTerminalSession(clearBuffer = false)
+            val msg = if (manual) {
+                "\r\n\u001b[32m[EasySSH] Reconnected to ${profile.name}\u001b[0m\r\n"
+            } else {
+                "\r\n\u001b[32m[EasySSH] Reconnected (attempt $attemptNum/${reconnectDelaysSecs.size})\u001b[0m\r\n"
+            }
+            ansiParser.feed(msg)
+            _terminalVersion.value += 1
+            true
+        } catch (e: Exception) {
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            _exitReason.value = msg
+            if (isNonRetryableError(msg)) {
+                _isReconnecting.value = false
+                _reconnectNextInSecs.value = null
+                reconnectJob?.cancel()
+                return true
+            }
+            if (manual) {
+                _isReconnecting.value = false
+                _reconnectNextInSecs.value = null
+            }
+            false
+        } finally {
+            tmpKeyFile?.delete()
+        }
+    }
+
     fun clearError() {
         _connectionError.value = null
     }
 
-    private fun startTerminalSession() {
-        terminalBuffer.clearAll()
-        _terminalVersion.value += 1
+    private fun startTerminalSession(clearBuffer: Boolean = true) {
+        if (clearBuffer) {
+            terminalBuffer.clearAll()
+            _terminalVersion.value += 1
+        }
         viewModelScope.launch {
             val streams = sshService.startTerminal(terminalBuffer.cols, terminalBuffer.rows)
             if (streams != null) {
@@ -267,6 +406,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun readTerminalOutput(inputStream: InputStream) {
         viewModelScope.launch(Dispatchers.IO) {
+            var reason: String? = null
             try {
                 val buffer = ByteArray(8192)
                 var bytesRead: Int
@@ -284,7 +424,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         lastEmit = now
                     }
                 }
-            } catch (_: Exception) {
+                reason = "Remote shell closed (EOF)"
+            } catch (e: Exception) {
+                reason = "SSH connection dropped: ${e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName}"
+            } finally {
+                if (!manualDisconnect && reason != null) {
+                    scheduleAutoReconnect(reason)
+                }
             }
         }
     }
@@ -343,6 +489,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        manualDisconnect = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+        _isReconnecting.value = false
+        _exitReason.value = null
+        _reconnectAttempt.value = 0
+        _reconnectNextInSecs.value = null
+        _reconnectExhausted.value = false
         sshService.disconnect()
         SessionHub.clear()
         runCatching { KeepAliveService.stop(getApplication()) }

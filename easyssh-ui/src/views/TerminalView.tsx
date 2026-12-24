@@ -23,8 +23,10 @@ interface TerminalViewProps {
   sftpPollSecs: number;
   onSelectTab: (sessionId: string) => void;
   onCloseTab: (sessionId: string) => void;
+  onReconnectTab: (tabId: string) => void;
+  onCancelReconnect: (tabId: string) => void;
   onOpenProfile: (profile: ConnectionProfile) => void;
-  onRegisterWriter: (sessionId: string, fn: ((data: string) => void) | null) => void;
+  onRegisterWriter: (tabId: string, fn: ((data: string) => void) | null) => void;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -37,6 +39,8 @@ export function TerminalView({
   sftpPollSecs,
   onSelectTab,
   onCloseTab,
+  onReconnectTab,
+  onCancelReconnect,
   onOpenProfile,
   onRegisterWriter,
   onToast,
@@ -95,7 +99,7 @@ export function TerminalView({
 
   const handleSaveTranscript = async () => {
     if (!activeTab) return;
-    const handle = paneRefs.current.get(activeTab.sessionId);
+    const handle = paneRefs.current.get(activeTab.tabId);
     if (!handle) return;
     const content = handle.getTranscript();
     const fname = `easyssh-${activeTab.profile.name}-${Date.now()}.log`.replace(/\s+/g, '-');
@@ -113,13 +117,13 @@ export function TerminalView({
         <div className="tab-list" role="tablist">
           {tabs.map((tab) => (
             <div
-              key={tab.sessionId}
+              key={tab.tabId}
               role="tab"
               aria-selected={tab.sessionId === activeTab?.sessionId}
               className={`term-tab ${tab.sessionId === activeTab?.sessionId ? 'active' : ''}`}
               onClick={() => onSelectTab(tab.sessionId)}
             >
-              <span className={`status-dot ${tab.connected ? 'ok' : 'err'}`} />
+              <span className={`status-dot ${tab.connected ? 'ok' : tab.reconnecting ? 'warn' : 'err'}`} />
               <span className="term-tab-title">{tab.profile.name}</span>
               <EnvBadge tag={tab.profile.envTag} />
               {tab.rttMs != null && <span className="mono tab-rtt">{tab.rttMs}ms</span>}
@@ -162,7 +166,7 @@ export function TerminalView({
             className="btn btn-ghost btn-icon"
             title="Search terminal (Ctrl+Shift+F)"
             aria-label="Search terminal"
-            onClick={() => activeTab && paneRefs.current.get(activeTab.sessionId)?.toggleSearch()}
+            onClick={() => activeTab && paneRefs.current.get(activeTab.tabId)?.toggleSearch()}
           >
             <Search size={14} />
           </button>
@@ -198,7 +202,7 @@ export function TerminalView({
             const isActive = tab.sessionId === activeTab?.sessionId;
             return (
               <div
-                key={tab.sessionId}
+                key={tab.tabId}
                 style={{
                   display: isActive ? 'flex' : 'none',
                   flex: 1,
@@ -207,14 +211,54 @@ export function TerminalView({
                 }}
               >
                 {!tab.connected && (
-                  <div className="alert alert-danger" style={{ borderRadius: 0, borderLeft: 'none', borderRight: 'none' }}>
-                    <span>Disconnected: {tab.exitReason || 'Connection closed'}</span>
+                  <div
+                    className={`alert ${tab.reconnecting ? 'alert-warning' : 'alert-danger'}`}
+                    style={{
+                      borderRadius: 0,
+                      borderLeft: 'none',
+                      borderRight: 'none',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span>
+                      <strong>{tab.reconnecting ? 'Reconnecting' : 'Disconnected'}</strong>
+                      {tab.exitReason ? ` — ${tab.exitReason}` : ''}
+                      {tab.reconnecting && tab.reconnectAttempt
+                        ? tab.reconnectNextInSecs && tab.reconnectNextInSecs > 0
+                          ? ` (attempt ${tab.reconnectAttempt}/6 in ${tab.reconnectNextInSecs}s)`
+                          : ` (attempt ${tab.reconnectAttempt}/6…)`
+                        : tab.reconnectExhausted
+                          ? ' (auto-reconnect stopped after 6 attempts)'
+                          : ''}
+                    </span>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {tab.reconnecting && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => onCancelReconnect(tab.tabId)}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => onReconnectTab(tab.tabId)}
+                      >
+                        Reconnect Now
+                      </button>
+                    </div>
                   </div>
                 )}
                 <TerminalPane
                   ref={(handle) => {
-                    paneRefs.current.set(tab.sessionId, handle);
-                    onRegisterWriter(tab.sessionId, handle ? handle.write : null);
+                    paneRefs.current.set(tab.tabId, handle);
+                    onRegisterWriter(tab.tabId, handle ? handle.write : null);
                   }}
                   themeMode={themeMode}
                   scrollbackLines={scrollbackLines}

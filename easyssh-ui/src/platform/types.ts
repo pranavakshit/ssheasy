@@ -116,11 +116,17 @@ export interface DiagnosticsResult {
 }
 
 export interface TerminalTabSession {
+  tabId: string;
   sessionId: string;
   profile: ConnectionProfile;
   rttMs?: number | null;
   connected: boolean;
   exitReason?: string;
+  reconnecting?: boolean;
+  reconnectAttempt?: number;
+  reconnectNextInSecs?: number;
+  reconnectExhausted?: boolean;
+  reconnectCancelled?: boolean;
 }
 
 export interface RemoteFileEntry {
