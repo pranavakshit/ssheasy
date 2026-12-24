@@ -28,6 +28,7 @@ import type {
 import { HostsView } from './views/HostsView';
 import { KeysView } from './views/KeysView';
 import { SettingsView } from './views/SettingsView';
+import { SftpView } from './views/SftpView';
 import { TerminalView } from './views/TerminalView';
 
 const DEFAULT_PREFS: AppPreferences = {
@@ -48,11 +49,6 @@ interface Toast {
 }
 
 const PHASE_COPY: Partial<Record<NavSection, { title: string; phase: string; desc: string }>> = {
-  sftp: {
-    title: 'SFTP File Explorer',
-    phase: 'Phase 3',
-    desc: 'Real-time 3s auto-refresh file manager, drag-and-drop uploads, chmod editor, inline remote text editor, and transfer bar.',
-  },
   monitor: {
     title: 'Server Monitor',
     phase: 'Phase 4',
@@ -306,6 +302,7 @@ export function App() {
             profiles={profiles}
             themeMode={prefs.themeMode}
             scrollbackLines={prefs.scrollbackLines}
+            sftpPollSecs={prefs.sftpPollSecs}
             onSelectTab={setActiveSessionId}
             onCloseTab={handleCloseTab}
             onOpenProfile={(p) => {
@@ -320,6 +317,13 @@ export function App() {
             onToast={pushToast}
           />
         </div>
+        {section === 'sftp' && (
+          <SftpView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            pollSecs={prefs.sftpPollSecs}
+            onToast={pushToast}
+          />
+        )}
         {section === 'keys' && (
           <KeysView keys={keys} profiles={profiles} onRefresh={refresh} onToast={pushToast} />
         )}

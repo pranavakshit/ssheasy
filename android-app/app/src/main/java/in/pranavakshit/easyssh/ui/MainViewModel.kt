@@ -304,14 +304,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadFiles(path: String) {
+    private var lastDirSig = ""
+
+    fun loadFiles(path: String, silent: Boolean = false) {
         viewModelScope.launch {
             try {
-                _currentPath.value = path
-                val fetchedFiles = sshService.listFiles(path)
-                _files.value = fetchedFiles.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                val resolved = if (path == "." || path == "~") {
+                    runCatching { sshService.canonicalize(path) }.getOrDefault(path)
+                } else path
+                val fetchedFiles = sshService.listFiles(resolved)
+                    .sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                val sig = fetchedFiles.joinToString("|") { "${it.name}:${it.attributes.size}:${it.attributes.mtime}:${it.isDirectory}" }
+                _currentPath.value = resolved
+                if (!silent || sig != lastDirSig) {
+                    lastDirSig = sig
+                    _files.value = fetchedFiles
+                }
             } catch (e: Exception) {
-                _connectionError.value = "SFTP list failed: ${e.message}"
+                if (!silent) _connectionError.value = "SFTP list failed: ${e.message}"
             }
         }
     }

@@ -1,5 +1,6 @@
 mod dpapi;
 mod session;
+mod sftp;
 mod ssh;
 mod store;
 
@@ -195,6 +196,93 @@ fn save_transcript(filename: String, content: String) -> Result<String, String> 
     session::save_transcript(&filename, &content)
 }
 
+#[tauri::command]
+async fn sftp_list(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<sftp::SftpListResult, String> {
+    sftp::list_dir(state.sessions.clone(), &session_id, &path).await
+}
+
+#[tauri::command]
+async fn sftp_read_text(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<String, String> {
+    sftp::read_text(state.sessions.clone(), &session_id, &path).await
+}
+
+#[tauri::command]
+async fn sftp_write_text(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    sftp::write_text(state.sessions.clone(), &session_id, &path, &content).await
+}
+
+#[tauri::command]
+async fn sftp_mkdir(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<(), String> {
+    sftp::mkdir(state.sessions.clone(), &session_id, &path).await
+}
+
+#[tauri::command]
+async fn sftp_rename(
+    state: State<'_, AppState>,
+    session_id: String,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    sftp::rename(state.sessions.clone(), &session_id, &old_path, &new_path).await
+}
+
+#[tauri::command]
+async fn sftp_delete(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    is_dir: bool,
+    recursive: bool,
+) -> Result<(), String> {
+    sftp::delete_entry(state.sessions.clone(), &session_id, &path, is_dir, recursive).await
+}
+
+#[tauri::command]
+async fn sftp_chmod(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    octal_mode: String,
+) -> Result<(), String> {
+    sftp::chmod(state.sessions.clone(), &session_id, &path, &octal_mode).await
+}
+
+#[tauri::command]
+async fn sftp_upload_bytes(
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_path: String,
+    bytes_b64: String,
+) -> Result<usize, String> {
+    sftp::upload_bytes(state.sessions.clone(), &session_id, &remote_path, &bytes_b64).await
+}
+
+#[tauri::command]
+async fn sftp_download_bytes(
+    state: State<'_, AppState>,
+    session_id: String,
+    remote_path: String,
+) -> Result<String, String> {
+    sftp::download_bytes(state.sessions.clone(), &session_id, &remote_path).await
+}
+
 pub fn run() {
     let store = Arc::new(AppStore::load().expect("failed to initialize EasySSH local store"));
     let sessions = Arc::new(SessionManager::default());
@@ -223,6 +311,15 @@ pub fn run() {
             diagnose_host,
             send_wol,
             save_transcript,
+            sftp_list,
+            sftp_read_text,
+            sftp_write_text,
+            sftp_mkdir,
+            sftp_rename,
+            sftp_delete,
+            sftp_chmod,
+            sftp_upload_bytes,
+            sftp_download_bytes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running EasySSH desktop application");

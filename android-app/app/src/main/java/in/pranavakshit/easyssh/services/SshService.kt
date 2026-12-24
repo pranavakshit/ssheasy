@@ -220,11 +220,70 @@ class SshService {
         return@withContext sftpClient?.ls(path) ?: emptyList()
     }
 
+    suspend fun canonicalize(path: String): String = withContext(Dispatchers.IO) {
+        if (!isConnected) throw Exception("Not connected")
+        sftpClient?.canonicalize(path) ?: path
+    }
+
+    suspend fun mkdir(path: String) = withContext(Dispatchers.IO) {
+        if (!isConnected) throw Exception("Not connected")
+        sftpClient?.mkdirs(path)
+    }
+
+    suspend fun rename(oldPath: String, newPath: String) = withContext(Dispatchers.IO) {
+        if (!isConnected) throw Exception("Not connected")
+        sftpClient?.rename(oldPath, newPath)
+    }
+
+    suspend fun chmod(path: String, octal: String) = withContext(Dispatchers.IO) {
+        if (!isConnected) throw Exception("Not connected")
+        val mode = octal.trim().toInt(8)
+        sftpClient?.chmod(path, mode)
+    }
+
+    suspend fun readTextFile(path: String): String = withContext(Dispatchers.IO) {
+        if (!isConnected) throw Exception("Not connected")
+        val sftp = sftpClient ?: throw Exception("SFTP not open")
+        val rf = sftp.open(path)
+        try {
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16384)
+            var offset = 0L
+            while (true) {
+                val n = rf.read(offset, buf, 0, buf.size)
+                if (n <= 0) break
+                if (out.size() + n > 2 * 1024 * 1024) {
+                    throw Exception("File exceeds 2 MB inline editor limit")
+                }
+                out.write(buf, 0, n)
+                offset += n
+            }
+            out.toString(Charsets.UTF_8.name())
+        } finally {
+            runCatching { rf.close() }
+        }
+    }
+
+    suspend fun writeTextFile(path: String, content: String) = withContext(Dispatchers.IO) {
+        if (!isConnected) throw Exception("Not connected")
+        val tmp = File.createTempFile("easyssh_edit_", ".tmp")
+        try {
+            tmp.writeText(content, Charsets.UTF_8)
+            sftpClient?.put(tmp.absolutePath, path)
+        } finally {
+            tmp.delete()
+        }
+    }
+
     suspend fun deleteFile(path: String) = withContext(Dispatchers.IO) {
         if (!isConnected) throw Exception("Not connected")
         val stat = sftpClient?.stat(path)
         if (stat?.type == FileMode.Type.DIRECTORY) {
-            sftpClient?.rmdir(path)
+            if (path == "/" || path == "/home" || path == "/root") {
+                throw Exception("Refusing to delete critical root directory")
+            }
+            val q = "'" + path.replace("'", "'\\''") + "'"
+            execCommand("rm -rf -- $q", timeoutSecs = 30)
         } else {
             sftpClient?.rm(path)
         }

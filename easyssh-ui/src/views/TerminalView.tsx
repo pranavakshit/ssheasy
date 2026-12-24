@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { EnvBadge } from '../components/EnvBadge';
 import { TerminalPane, type TerminalPaneHandle } from '../components/TerminalPane';
+import { SftpView } from './SftpView';
 import type { ConnectionProfile, TerminalTabSession, ThemeMode } from '../platform/types';
 import { getTransport } from '../platform/transport';
 
@@ -19,6 +20,7 @@ interface TerminalViewProps {
   profiles: ConnectionProfile[];
   themeMode: ThemeMode;
   scrollbackLines: number;
+  sftpPollSecs: number;
   onSelectTab: (sessionId: string) => void;
   onCloseTab: (sessionId: string) => void;
   onOpenProfile: (profile: ConnectionProfile) => void;
@@ -32,6 +34,7 @@ export function TerminalView({
   profiles,
   themeMode,
   scrollbackLines,
+  sftpPollSecs,
   onSelectTab,
   onCloseTab,
   onOpenProfile,
@@ -245,13 +248,7 @@ export function TerminalView({
               }}
             />
             <div className="split-right-pane">
-              <div className="empty-state" style={{ border: 'none', margin: 'auto' }}>
-                <span className="badge badge-accent">Phase 3</span>
-                <strong>Docked SFTP Explorer</strong>
-                <span style={{ fontSize: 12 }}>
-                  Real-time 3s SFTP panel docks alongside {activeTab?.profile.name} in Phase 3.
-                </span>
-              </div>
+              <SftpView session={activeTab} pollSecs={sftpPollSecs} compact onToast={onToast} />
             </div>
           </>
         )}

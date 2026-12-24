@@ -962,3 +962,11 @@ dialog.modal[open] {
   max-width: 280px;
   padding: 4px 8px;
 }
+
+.sftp-compact {
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px;
+  flex: 1;
+  overflow-y: auto;
+}

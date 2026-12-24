@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.*
 import `in`.pranavakshit.easyssh.data.ConnectionProfile
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.screens.ExplorerScreen
 import `in`.pranavakshit.easyssh.ui.screens.KeysScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfileEditorScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfilesScreen
@@ -198,50 +199,6 @@ fun ConnectedScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                 TerminalScreen(viewModel = viewModel, onDisconnect = onDisconnect)
             } else {
                 ExplorerScreen(viewModel = viewModel, onDisconnect = onDisconnect)
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun ExplorerScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
-    val files by viewModel.files.collectAsState()
-    val currentPath by viewModel.currentPath.collectAsState()
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(currentPath) },
-                actions = {
-                    Button(onClick = onDisconnect) { Text("Disconnect") }
-                },
-            )
-        },
-    ) { padding ->
-        LazyColumn(contentPadding = padding, modifier = Modifier.fillMaxSize()) {
-            items(files) { file ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            if (file.isDirectory) viewModel.loadFiles(file.path)
-                        }
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(modifier = Modifier.weight(1f)) {
-                        Icon(
-                            imageVector = if (file.isDirectory) Icons.Default.Folder else Icons.AutoMirrored.Filled.InsertDriveFile,
-                            contentDescription = null,
-                            modifier = Modifier.padding(end = 8.dp),
-                        )
-                        Text(text = file.name)
-                    }
-                    IconButton(onClick = { viewModel.deleteFile(file.path) }) {
-                        Icon(Icons.Default.Clear, contentDescription = "Delete")
-                    }
-                }
             }
         }
     }

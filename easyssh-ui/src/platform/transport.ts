@@ -10,6 +10,7 @@ import type {
   KnownHostEntry,
   OpenSessionResult,
   ProfileDraft,
+  SftpListResult,
   StoredKeyBlob,
   StoredKeySummary,
   TestConnectResult,
@@ -42,6 +43,15 @@ export interface EasySshTransport {
   diagnoseHost(host: string, port: number): Promise<DiagnosticsResult>;
   sendWol(macAddress: string, broadcastIp?: string): Promise<string>;
   saveTranscript(filename: string, content: string): Promise<string>;
+  sftpList(sessionId: string, path: string): Promise<SftpListResult>;
+  sftpReadText(sessionId: string, path: string): Promise<string>;
+  sftpWriteText(sessionId: string, path: string, content: string): Promise<void>;
+  sftpMkdir(sessionId: string, path: string): Promise<void>;
+  sftpRename(sessionId: string, oldPath: string, newPath: string): Promise<void>;
+  sftpDelete(sessionId: string, path: string, isDir: boolean, recursive: boolean): Promise<void>;
+  sftpChmod(sessionId: string, path: string, octalMode: string): Promise<void>;
+  sftpUploadBytes(sessionId: string, remotePath: string, bytesB64: string): Promise<number>;
+  sftpDownloadBytes(sessionId: string, remotePath: string): Promise<string>;
 }
 
 interface TauriInternals {
@@ -104,6 +114,15 @@ function createTauriTransport(): EasySshTransport {
     sendWol: (macAddress, broadcastIp) =>
       invoke('send_wol', { macAddress, broadcastIp: broadcastIp || null }),
     saveTranscript: (filename, content) => invoke('save_transcript', { filename, content }),
+    sftpList: (sessionId, path) => invoke('sftp_list', { sessionId, path }),
+    sftpReadText: (sessionId, path) => invoke('sftp_read_text', { sessionId, path }),
+    sftpWriteText: (sessionId, path, content) => invoke('sftp_write_text', { sessionId, path, content }),
+    sftpMkdir: (sessionId, path) => invoke('sftp_mkdir', { sessionId, path }),
+    sftpRename: (sessionId, oldPath, newPath) => invoke('sftp_rename', { sessionId, oldPath, newPath }),
+    sftpDelete: (sessionId, path, isDir, recursive) => invoke('sftp_delete', { sessionId, path, isDir, recursive }),
+    sftpChmod: (sessionId, path, octalMode) => invoke('sftp_chmod', { sessionId, path, octalMode }),
+    sftpUploadBytes: (sessionId, remotePath, bytesB64) => invoke('sftp_upload_bytes', { sessionId, remotePath, bytesB64 }),
+    sftpDownloadBytes: (sessionId, remotePath) => invoke('sftp_download_bytes', { sessionId, remotePath }),
   };
 }
 
@@ -343,6 +362,33 @@ function createWebTransport(): EasySshTransport {
       a.click();
       URL.revokeObjectURL(url);
       return filename;
+    },
+    async sftpList() {
+      throw new Error('SFTP relay goes live in Phase 7 on easyssh.pranavakshit.in.');
+    },
+    async sftpReadText() {
+      throw new Error('SFTP relay goes live in Phase 7.');
+    },
+    async sftpWriteText() {
+      throw new Error('SFTP relay goes live in Phase 7.');
+    },
+    async sftpMkdir() {
+      throw new Error('SFTP relay goes live in Phase 7.');
+    },
+    async sftpRename() {
+      throw new Error('SFTP relay goes live in Phase 7.');
+    },
+    async sftpDelete() {
+      throw new Error('SFTP relay goes live in Phase 7.');
+    },
+    async sftpChmod() {
+      throw new Error('SFTP relay goes live in Phase 7.');
+    },
+    async sftpUploadBytes() {
+      throw new Error('SFTP relay goes live in Phase 7.');
+    },
+    async sftpDownloadBytes() {
+      throw new Error('SFTP relay goes live in Phase 7.');
     },
   };
 }

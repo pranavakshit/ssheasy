@@ -123,6 +123,22 @@ export interface TerminalTabSession {
   exitReason?: string;
 }
 
+export interface RemoteFileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  isSymlink: boolean;
+  permissions: string;
+  octalMode: string;
+  size: number;
+  modifiedEpoch: number;
+}
+
+export interface SftpListResult {
+  resolvedPath: string;
+  entries: RemoteFileEntry[];
+}
+
 export type NavSection =
   | 'hosts'
   | 'terminal'
