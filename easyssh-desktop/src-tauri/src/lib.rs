@@ -14,7 +14,7 @@ use easyssh_core::parsers::parse_ssh_config;
 use ops::{ContainerListResult, MonitorSnapshot, MonitorState};
 use session::{DiagnosticsResult, OpenSessionResult, SessionManager};
 use std::sync::Arc;
-use store::{AppStore, ProfileDraft, StoredKeySummary};
+use store::{AppStore, DataDirStatus, ProfileDraft, StoredKeySummary};
 use tauri::{AppHandle, Manager, State, Theme};
 use tunnels::{ActiveTunnelInfo, TunnelManager};
 
@@ -201,8 +201,27 @@ fn send_wol(mac_address: String, broadcast_ip: Option<String>) -> Result<String,
 }
 
 #[tauri::command]
-fn save_transcript(filename: String, content: String) -> Result<String, String> {
-    session::save_transcript(&filename, &content)
+fn get_data_dir_status(state: State<'_, AppState>) -> DataDirStatus {
+    state.store.data_dir_status()
+}
+
+#[tauri::command]
+fn pick_data_dir() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Choose EasySSH Portable Data Folder")
+        .pick_folder()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn configure_data_dir(state: State<'_, AppState>, path: String) -> Result<DataDirStatus, String> {
+    state.store.configure_data_dir(&path)
+}
+
+#[tauri::command]
+fn save_transcript(state: State<'_, AppState>, filename: String, content: String) -> Result<String, String> {
+    let base = state.store.active_data_dir();
+    session::save_transcript(&base, &filename, &content)
 }
 
 #[tauri::command]
@@ -530,6 +549,9 @@ pub fn run() {
             close_session,
             diagnose_host,
             send_wol,
+            get_data_dir_status,
+            pick_data_dir,
+            configure_data_dir,
             save_transcript,
             sftp_list,
             sftp_read_text,

@@ -44,8 +44,11 @@ cargo test --workspace
 # Shared Web/Desktop UI
 Set-Location easyssh-ui; npm ci; npm run typecheck; npm run build
 
-# Windows Native Desktop release binary
-cargo build --release -p easyssh-desktop
+# Windows Native Desktop — Installer EXE (NSIS -> dist-windows/EasySSH_1.0.0_x64-setup.exe)
+Set-Location easyssh-desktop\src-tauri; npx -y @tauri-apps/cli@2 build --bundles nsis
+
+# Windows Native Desktop — Portable Standalone EXE (asks once for data folder -> remembers forever)
+cargo build --release -p easyssh-desktop --features portable
 
 # Android cross-platform crypto test (tests/vault_vectors.json) + debug APK
 Set-Location android-app

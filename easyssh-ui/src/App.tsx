@@ -18,6 +18,7 @@ import { getTransport } from './platform/transport';
 import type {
   AppPreferences,
   ConnectionProfile,
+  DataDirStatus,
   KnownHostEntry,
   NavSection,
   OpenSessionResult,
@@ -62,6 +63,8 @@ export function App() {
   const [keys, setKeys] = useState<StoredKeySummary[]>([]);
   const [knownHosts, setKnownHosts] = useState<KnownHostEntry[]>([]);
   const [prefs, setPrefs] = useState<AppPreferences>(DEFAULT_PREFS);
+  const [dataDirStatus, setDataDirStatus] = useState<DataDirStatus | null>(null);
+  const [portableInput, setPortableInput] = useState('');
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [, setThemeTick] = useState(0);
 
@@ -79,6 +82,12 @@ export function App() {
   }, []);
 
   const refresh = useCallback(async () => {
+    const status = await transport.getDataDirStatus();
+    setDataDirStatus(status);
+    setPortableInput((prev) => prev || status.dataDir || status.defaultDir);
+    if (status.isPortable && !status.configured) {
+      return;
+    }
     const [p, k, kh, pr] = await Promise.all([
       transport.listProfiles(),
       transport.listKeys(),
@@ -222,7 +231,100 @@ export function App() {
     </button>
   );
 
+  const handleConfigurePortableDir = useCallback(
+    async (chosenPath: string) => {
+      try {
+        const nextStatus = await transport.configureDataDir(chosenPath);
+        setDataDirStatus(nextStatus);
+        await refresh();
+        pushToast(`Using portable folder: ${nextStatus.dataDir}`, 'success');
+      } catch (err) {
+        pushToast(String(err), 'error');
+      }
+    },
+    [transport, refresh, pushToast],
+  );
+
+  const handleChangeDataDir = useCallback(async () => {
+    const picked = await transport.pickDataDir();
+    if (picked) await handleConfigurePortableDir(picked);
+  }, [transport, handleConfigurePortableDir]);
+
   const placeholder = PHASE_COPY[section];
+
+  if (dataDirStatus && dataDirStatus.isPortable && !dataDirStatus.configured) {
+    return (
+      <div
+        style={{
+          height: '100%',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 24,
+          background: 'var(--bg-canvas)',
+        }}
+      >
+        <div className="settings-section" style={{ width: 'min(540px, 100%)', padding: 28, gap: 16 }}>
+          <div className="brand" style={{ fontSize: 18 }}>
+            <img src="/favicon.svg" alt="" className="brand-mark" style={{ width: 28, height: 28 }} />
+            <span>EasySSH Portable — First Launch</span>
+          </div>
+          <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: 13 }}>
+            Choose a folder where EasySSH Portable will permanently store your DPAPI-encrypted hosts, SSH keys,
+            trusted host keys (TOFU), preferences, and transcripts. This folder path is remembered forever next to
+            the executable — <code>%APPDATA%</code> is never used.
+          </p>
+          <div className="field">
+            <label htmlFor="portable-dir-input">Data Folder Path</label>
+            <div className="input-with-btn">
+              <input
+                id="portable-dir-input"
+                className="input mono"
+                value={portableInput}
+                onChange={(e) => setPortableInput(e.target.value)}
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  const picked = await transport.pickDataDir();
+                  if (picked) setPortableInput(picked);
+                }}
+              >
+                <FolderOpen size={15} />
+                Browse…
+              </button>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => handleConfigurePortableDir(dataDirStatus.defaultDir)}
+            >
+              Use Default ({dataDirStatus.defaultDir.split(/[\\/]/).pop() || 'EasySSH-Data'})
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!portableInput.trim()}
+              onClick={() => handleConfigurePortableDir(portableInput.trim())}
+            >
+              Save &amp; Launch EasySSH
+            </button>
+          </div>
+          <div className="toast-container" aria-live="polite">
+            {toasts.map((t) => (
+              <div key={t.id} className={`toast ${t.kind}`}>
+                <span>{t.message}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="app-shell">
@@ -352,6 +454,8 @@ export function App() {
           <SettingsView
             prefs={prefs}
             knownHosts={knownHosts}
+            dataDirStatus={dataDirStatus}
+            onChangeDataDir={handleChangeDataDir}
             onSavePrefs={handleSavePrefs}
             onRemoveKnownHost={handleRemoveKnownHost}
             onThemeChange={handleThemeChange}

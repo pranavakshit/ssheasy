@@ -63,47 +63,231 @@ struct DiskState {
 }
 
 pub struct AppStore {
+    inner: Mutex<StoreInner>,
+}
+
+struct StoreInner {
+    data_dir: PathBuf,
     path: PathBuf,
-    inner: Mutex<DiskState>,
+    configured: bool,
+    state: DiskState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDirStatus {
+    pub is_portable: bool,
+    pub configured: bool,
+    pub data_dir: Option<String>,
+    pub default_dir: String,
+    pub marker_path: Option<String>,
+}
+
+pub fn is_portable_build() -> bool {
+    cfg!(feature = "portable")
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn portable_marker_primary() -> PathBuf {
+    exe_dir().join("easyssh.data-dir.txt")
+}
+
+fn portable_marker_fallback() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("EasySSH")
+        .join("portable-dir.txt")
+}
+
+fn default_portable_dir() -> PathBuf {
+    exe_dir().join("EasySSH-Data")
+}
+
+fn standard_data_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("EasySSH")
+}
+
+fn read_portable_marker() -> Option<(PathBuf, PathBuf)> {
+    for candidate in [portable_marker_primary(), portable_marker_fallback()] {
+        if candidate.exists() {
+            if let Ok(raw) = fs::read_to_string(&candidate) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return Some((PathBuf::from(trimmed), candidate));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn write_portable_marker(dir: &PathBuf) -> Result<PathBuf, String> {
+    let content = dir.to_string_lossy().to_string();
+    let primary = portable_marker_primary();
+    if fs::write(&primary, &content).is_ok() {
+        return Ok(primary);
+    }
+    // Fallback only if the exe sits in a read-only folder (e.g. Program Files)
+    let fallback = portable_marker_fallback();
+    if let Some(parent) = fallback.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating marker dir: {e}"))?;
+    }
+    fs::write(&fallback, &content).map_err(|e| format!("Failed saving portable folder path: {e}"))?;
+    Ok(fallback)
+}
+
+fn load_disk_state(path: &PathBuf) -> DiskState {
+    if path.exists() {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DiskState>(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        DiskState::default()
+    }
 }
 
 impl AppStore {
     pub fn load() -> Result<Self, String> {
-        let base = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("EasySSH");
+        if is_portable_build() {
+            if let Some((dir, _marker)) = read_portable_marker() {
+                let _ = fs::create_dir_all(&dir);
+                let path = dir.join("vault_local.json");
+                let state = load_disk_state(&path);
+                return Ok(Self {
+                    inner: Mutex::new(StoreInner {
+                        data_dir: dir,
+                        path,
+                        configured: true,
+                        state,
+                    }),
+                });
+            }
+            // First launch in portable mode: do NOT touch %APPDATA% until user chooses a folder
+            let def = default_portable_dir();
+            return Ok(Self {
+                inner: Mutex::new(StoreInner {
+                    path: def.join("vault_local.json"),
+                    data_dir: def,
+                    configured: false,
+                    state: DiskState::default(),
+                }),
+            });
+        }
+
+        let base = standard_data_dir();
         fs::create_dir_all(&base).map_err(|e| format!("Failed creating config dir: {e}"))?;
         let path = base.join("vault_local.json");
-        let state = if path.exists() {
-            let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            serde_json::from_str::<DiskState>(&raw).unwrap_or_default()
-        } else {
-            DiskState::default()
-        };
+        let state = load_disk_state(&path);
         Ok(Self {
-            path,
-            inner: Mutex::new(state),
+            inner: Mutex::new(StoreInner {
+                data_dir: base,
+                path,
+                configured: true,
+                state,
+            }),
         })
     }
 
-    fn save_locked(&self, state: &DiskState) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
+    pub fn data_dir_status(&self) -> DataDirStatus {
+        let guard = self.inner.lock().unwrap();
+        let marker_path = if is_portable_build() {
+            read_portable_marker().map(|(_, m)| m.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        DataDirStatus {
+            is_portable: is_portable_build(),
+            configured: guard.configured,
+            data_dir: if guard.configured {
+                Some(guard.data_dir.to_string_lossy().to_string())
+            } else {
+                None
+            },
+            default_dir: if is_portable_build() {
+                default_portable_dir().to_string_lossy().to_string()
+            } else {
+                standard_data_dir().to_string_lossy().to_string()
+            },
+            marker_path,
+        }
+    }
+
+    pub fn configure_data_dir(&self, dir_str: &str) -> Result<DataDirStatus, String> {
+        let trimmed = dir_str.trim();
+        if trimmed.is_empty() {
+            return Err("Folder path cannot be empty.".to_string());
+        }
+        let dir = PathBuf::from(trimmed);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create or access folder '{}': {e}", dir.display()))?;
+        // Verify folder is writable with a temp probe file
+        let probe = dir.join(".easyssh-write-test");
+        fs::write(&probe, b"ok")
+            .map_err(|e| format!("Folder '{}' is not writable: {e}", dir.display()))?;
+        let _ = fs::remove_file(&probe);
+
+        let marker = if is_portable_build() {
+            Some(write_portable_marker(&dir)?.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let path = dir.join("vault_local.json");
+        let state = load_disk_state(&path);
+        let mut guard = self.inner.lock().unwrap();
+        guard.data_dir = dir.clone();
+        guard.path = path;
+        guard.configured = true;
+        guard.state = state;
+
+        Ok(DataDirStatus {
+            is_portable: is_portable_build(),
+            configured: true,
+            data_dir: Some(dir.to_string_lossy().to_string()),
+            default_dir: if is_portable_build() {
+                default_portable_dir().to_string_lossy().to_string()
+            } else {
+                standard_data_dir().to_string_lossy().to_string()
+            },
+            marker_path: marker,
+        })
+    }
+
+    pub fn active_data_dir(&self) -> PathBuf {
+        self.inner.lock().unwrap().data_dir.clone()
+    }
+
+    fn save_locked(&self, inner: &StoreInner) -> Result<(), String> {
+        if !inner.configured {
+            return Err("Data folder is not configured yet.".to_string());
+        }
+        let _ = fs::create_dir_all(&inner.data_dir);
+        let json = serde_json::to_string_pretty(&inner.state).map_err(|e| e.to_string())?;
+        let tmp = inner.path.with_extension("json.tmp");
         fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        fs::rename(&tmp, &inner.path).map_err(|e| e.to_string())
     }
 
     pub fn list_profiles(&self) -> Vec<ConnectionProfile> {
         let guard = self.inner.lock().unwrap();
-        let mut out: Vec<_> = guard.profiles.iter().filter(|p| !p.deleted).cloned().collect();
+        let mut out: Vec<_> = guard.state.profiles.iter().filter(|p| !p.deleted).cloned().collect();
         out.sort_by(|a, b| b.last_connected.cmp(&a.last_connected).then_with(|| a.name.cmp(&b.name)));
         out
     }
 
     pub fn get_profile(&self, id: &str) -> Option<(ConnectionProfile, Option<String>, Option<String>)> {
         let guard = self.inner.lock().unwrap();
-        let p = guard.profiles.iter().find(|p| p.id == id && !p.deleted)?.clone();
-        let sec = guard.secrets.get(id);
+        let p = guard.state.profiles.iter().find(|p| p.id == id && !p.deleted)?.clone();
+        let sec = guard.state.secrets.get(id);
         let pwd = sec
             .and_then(|s| s.password_dpapi.as_deref())
             .and_then(|b| dpapi::unprotect_secret(b).ok())
@@ -124,13 +308,13 @@ impl AppStore {
         p.updated_at = Utc::now();
         p.deleted = false;
 
-        if let Some(pos) = guard.profiles.iter().position(|x| x.id == p.id) {
-            guard.profiles[pos] = p.clone();
+        if let Some(pos) = guard.state.profiles.iter().position(|x| x.id == p.id) {
+            guard.state.profiles[pos] = p.clone();
         } else {
-            guard.profiles.push(p.clone());
+            guard.state.profiles.push(p.clone());
         }
 
-        let entry = guard.secrets.entry(p.id.clone()).or_default();
+        let entry = guard.state.secrets.entry(p.id.clone()).or_default();
         if let Some(pwd) = draft.password {
             if !pwd.is_empty() {
                 entry.password_dpapi = Some(dpapi::protect_secret(&pwd)?);
@@ -148,7 +332,7 @@ impl AppStore {
 
     pub fn mark_connected(&self, id: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(p) = guard.profiles.iter_mut().find(|p| p.id == id) {
+        if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == id) {
             p.last_connected = Some(Utc::now());
             p.updated_at = Utc::now();
             self.save_locked(&guard)?;
@@ -158,16 +342,16 @@ impl AppStore {
 
     pub fn delete_profile(&self, id: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap();
-        guard.profiles.retain(|p| p.id != id);
-        guard.secrets.remove(id);
+        guard.state.profiles.retain(|p| p.id != id);
+        guard.state.secrets.remove(id);
         self.save_locked(&guard)
     }
 
     pub fn save_imported_profiles(&self, profiles: Vec<ConnectionProfile>) -> Result<Vec<ConnectionProfile>, String> {
         let mut guard = self.inner.lock().unwrap();
         for p in &profiles {
-            if !guard.profiles.iter().any(|existing| existing.host == p.host && existing.username == p.username && existing.port == p.port) {
-                guard.profiles.push(p.clone());
+            if !guard.state.profiles.iter().any(|existing| existing.host == p.host && existing.username == p.username && existing.port == p.port) {
+                guard.state.profiles.push(p.clone());
             }
         }
         self.save_locked(&guard)?;
@@ -176,12 +360,13 @@ impl AppStore {
 
     pub fn list_keys(&self) -> Vec<StoredKeySummary> {
         let guard = self.inner.lock().unwrap();
-        guard.keys.iter().map(key_summary).collect()
+        guard.state.keys.iter().map(key_summary).collect()
     }
 
     pub fn get_key_blob(&self, id: &str) -> Result<StoredKeyBlob, String> {
         let guard = self.inner.lock().unwrap();
         let rec = guard
+            .state
             .keys
             .iter()
             .find(|k| k.id == id)
@@ -227,19 +412,19 @@ impl AppStore {
         };
         let summary = key_summary(&rec);
         let mut guard = self.inner.lock().unwrap();
-        guard.keys.push(rec);
+        guard.state.keys.push(rec);
         self.save_locked(&guard)?;
         Ok(summary)
     }
 
     pub fn delete_key(&self, id: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap();
-        guard.keys.retain(|k| k.id != id);
+        guard.state.keys.retain(|k| k.id != id);
         self.save_locked(&guard)
     }
 
     pub fn list_known_hosts(&self) -> Vec<KnownHostEntry> {
-        self.inner.lock().unwrap().known_hosts.clone()
+        self.inner.lock().unwrap().state.known_hosts.clone()
     }
 
     pub fn known_hosts_store(&self) -> KnownHostsStore {
@@ -249,23 +434,23 @@ impl AppStore {
 
     pub fn save_known_hosts(&self, store: &KnownHostsStore) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap();
-        guard.known_hosts = store.entries().to_vec();
+        guard.state.known_hosts = store.entries().to_vec();
         self.save_locked(&guard)
     }
 
     pub fn remove_known_host(&self, host_key_id: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap();
-        guard.known_hosts.retain(|e| e.host_key_id != host_key_id);
+        guard.state.known_hosts.retain(|e| e.host_key_id != host_key_id);
         self.save_locked(&guard)
     }
 
     pub fn get_preferences(&self) -> AppPreferences {
-        self.inner.lock().unwrap().preferences.clone()
+        self.inner.lock().unwrap().state.preferences.clone()
     }
 
     pub fn save_preferences(&self, prefs: AppPreferences) -> Result<AppPreferences, String> {
         let mut guard = self.inner.lock().unwrap();
-        guard.preferences = prefs.clone();
+        guard.state.preferences = prefs.clone();
         self.save_locked(&guard)?;
         Ok(prefs)
     }

@@ -444,7 +444,7 @@ pub fn send_wol(mac_address: &str, broadcast_ip: Option<&str>) -> Result<String,
     Ok(format!("Sent Wake-on-LAN magic packet for {mac_address} to {target}"))
 }
 
-pub fn save_transcript(filename: &str, content: &str) -> Result<String, String> {
+pub fn save_transcript(base_dir: &std::path::Path, filename: &str, content: &str) -> Result<String, String> {
     let safe: String = filename
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
@@ -454,10 +454,7 @@ pub fn save_transcript(filename: &str, content: &str) -> Result<String, String> 
     } else {
         safe
     };
-    let dir = dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("EasySSH")
-        .join("transcripts");
+    let dir = base_dir.join("transcripts");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(name);
     std::fs::write(&path, content).map_err(|e| e.to_string())?;

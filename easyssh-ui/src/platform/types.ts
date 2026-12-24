@@ -266,6 +266,14 @@ export interface Snippet {
   command: string;
 }
 
+export interface DataDirStatus {
+  isPortable: boolean;
+  configured: boolean;
+  dataDir: string | null;
+  defaultDir: string;
+  markerPath?: string | null;
+}
+
 export type NavSection =
   | 'hosts'
   | 'terminal'

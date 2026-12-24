@@ -1,10 +1,12 @@
-import { ShieldCheck, Trash2 } from 'lucide-react';
-import type { AppPreferences, KnownHostEntry, ThemeMode } from '../platform/types';
+import { FolderOpen, ShieldCheck, Trash2 } from 'lucide-react';
+import type { AppPreferences, DataDirStatus, KnownHostEntry, ThemeMode } from '../platform/types';
 import { getSystemPrefersDark } from '../platform/theme';
 
 interface SettingsViewProps {
   prefs: AppPreferences;
   knownHosts: KnownHostEntry[];
+  dataDirStatus: DataDirStatus | null;
+  onChangeDataDir: () => Promise<void>;
   onSavePrefs: (next: AppPreferences) => Promise<void>;
   onRemoveKnownHost: (id: string) => Promise<void>;
   onThemeChange: (mode: ThemeMode) => void;
@@ -13,6 +15,8 @@ interface SettingsViewProps {
 export function SettingsView({
   prefs,
   knownHosts,
+  dataDirStatus,
+  onChangeDataDir,
   onSavePrefs,
   onRemoveKnownHost,
   onThemeChange,
@@ -53,6 +57,30 @@ export function SettingsView({
             </div>
           </div>
         </section>
+
+        {dataDirStatus?.dataDir && (
+          <section className="settings-section">
+            <h2>
+              <FolderOpen size={15} style={{ verticalAlign: -2, marginRight: 6 }} />
+              Storage Location {dataDirStatus.isPortable && <span className="badge badge-accent" style={{ marginLeft: 6 }}>Portable</span>}
+            </h2>
+            <div className="settings-row">
+              <div style={{ minWidth: 0 }}>
+                <div className="mono" style={{ fontSize: 12.5, wordBreak: 'break-all' }}>{dataDirStatus.dataDir}</div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  {dataDirStatus.isPortable
+                    ? `Remembered permanently in ${dataDirStatus.markerPath || 'easyssh.data-dir.txt'}.`
+                    : 'Standard per-user Windows AppData folder.'}
+                </div>
+              </div>
+              {dataDirStatus.isPortable && (
+                <button type="button" className="btn btn-sm" onClick={onChangeDataDir}>
+                  Change Folder…
+                </button>
+              )}
+            </div>
+          </section>
+        )}
 
         <section className="settings-section">
           <h2>Defaults &amp; Privacy</h2>

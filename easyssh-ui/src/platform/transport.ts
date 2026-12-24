@@ -7,6 +7,7 @@ import type {
   AppPreferences,
   ConnectionProfile,
   ContainerListResult,
+  DataDirStatus,
   DiagnosticsResult,
   KnownHostEntry,
   MonitorSnapshot,
@@ -47,6 +48,9 @@ export interface EasySshTransport {
   onTerminalExit(cb: (sessionId: string, reason: string) => void): Promise<() => void>;
   diagnoseHost(host: string, port: number): Promise<DiagnosticsResult>;
   sendWol(macAddress: string, broadcastIp?: string): Promise<string>;
+  getDataDirStatus(): Promise<DataDirStatus>;
+  pickDataDir(): Promise<string | null>;
+  configureDataDir(path: string): Promise<DataDirStatus>;
   saveTranscript(filename: string, content: string): Promise<string>;
   sftpList(sessionId: string, path: string): Promise<SftpListResult>;
   sftpReadText(sessionId: string, path: string): Promise<string>;
@@ -139,6 +143,9 @@ function createTauriTransport(): EasySshTransport {
     diagnoseHost: (host, port) => invoke('diagnose_host', { host, port }),
     sendWol: (macAddress, broadcastIp) =>
       invoke('send_wol', { macAddress, broadcastIp: broadcastIp || null }),
+    getDataDirStatus: () => invoke('get_data_dir_status'),
+    pickDataDir: () => invoke('pick_data_dir'),
+    configureDataDir: (path) => invoke('configure_data_dir', { path }),
     saveTranscript: (filename, content) => invoke('save_transcript', { filename, content }),
     sftpList: (sessionId, path) => invoke('sftp_list', { sessionId, path }),
     sftpReadText: (sessionId, path) => invoke('sftp_read_text', { sessionId, path }),
@@ -400,6 +407,20 @@ function createWebTransport(): EasySshTransport {
     },
     async sendWol() {
       throw new Error('Wake-on-LAN requires local UDP broadcast (use EasySSH Desktop or Android).');
+    },
+    async getDataDirStatus() {
+      return {
+        isPortable: false,
+        configured: true,
+        dataDir: null,
+        defaultDir: '',
+      };
+    },
+    async pickDataDir() {
+      return null;
+    },
+    async configureDataDir(path) {
+      return { isPortable: false, configured: true, dataDir: path, defaultDir: path };
     },
     async saveTranscript(filename, content) {
       const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
