@@ -11,20 +11,21 @@ actor "Android User" as user_android
 actor "Android Auto\nHead Unit" as car_unit
 
 package "Shared Core & Frontend (v1.1.0)" {
-  component "easyssh-core (Rust)\nModels, ShellQuote, SSRF,\nParsers, TOFU, Argon2id/AES-GCM" as core_lib
-  component "easyssh-ui (React + TS + Vite)\nauthStore (RAM JWT + Auto-Refresh),\nDefault Login Gate, qrcode.react 2FA QR,\nopsCommands, vaultCrypto, xterm.js, SFTP,\nMonitor, Docker, Account" as ui_shared
+  component "easyssh-core (Rust)\nModels (30d Tombstones), ShellQuote, SSRF,\nParsers, TOFU, Argon2id/AES-GCM,\nCanonical Timestamp-Free Vault Hash" as core_lib
+  component "easyssh-ui (React + TS + Vite)\nauthStore, Auto-Sync Engine (Launch/30m/Disconnect/Exit),\nRecycle Bin (30d), Conflict Prompt, 30d Deletion Countdown,\nRed Disconnect, qrcode.react 2FA QR, opsCommands,\nvaultCrypto, xterm.js, SFTP, Monitor, Docker, Account" as ui_shared
+  database "Browser IndexedDB (Web)\nNon-extractable WebCrypto Key\n& Encrypted Vault Cache" as web_idb
 }
 
 package "Windows Native Client (easyssh-desktop)" {
-  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops,\nvault_* & auth_* IPC, Portable Picker" as desktop_tauri
-  database "Windows DPAPI\nvault_local.json\n(+ refresh & 2FA trust tokens)" as dpapi
+  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops, vault_* & auth_* IPC,\nRecycle Bin (30d), CloseRequested Sync Modal, Portable Picker" as desktop_tauri
+  database "Windows DPAPI\nvault_local.json, sync secret,\nrefresh & 2FA trust tokens" as dpapi
   component "mstsc.exe\n(Loopback Tunnel)" as mstsc
   artifact "Offline .easyssh\nEncrypted Backup" as offline_file
 }
 
 package "Android Native Client (in.pranavakshit.easyssh v1.1.0 / vc=2)" {
-  component "Compose App (Kotlin, R8 Release)\nDefault Login Gate, Canvas ANSI Terminal,\nSFTP, Monitor, Docker, ZXing 2FA QR,\nVault Sync, SAF .easyssh, FLAG_SECURE" as android_app
-  database "Android Keystore\nAES-256-GCM (creds, keys,\nAuthSessionStore RT & 2FA trust)" as keystore
+  component "Compose App (Kotlin, R8 Release)\nAuto-Sync, 30d Recycle Bin, Conflict & Deletion UI,\nBack->Hosts 4-Option Exit, Red Disconnect, Canvas Terminal,\nSFTP, Monitor, Docker, ZXing QR, SAF .easyssh, FLAG_SECURE" as android_app
+  database "Android Keystore\nAES-256-GCM (creds, keys,\nsync secret, RT & 2FA trust)" as keystore
   component "KeepAliveService\n(Foreground Notification)" as keepalive
   component "EasySshCarAppService\n(androidx.car.app Read-Only)" as auto_svc
   component "External RDP App\n(rdp:// Handoff)" as rdp_ext
@@ -38,8 +39,8 @@ node "Oracle VM — /opt/easyssh (aarch64)" {
   component "Relay (/ws/ssh + /v1/relay/diagnose)\nrussh + russh-sftp (8 MB cap)\nSSRF-guarded public IP" as ws_relay
   artifact "Static Web UI\n(easyssh-ui/dist + theme-init.js)" as static_ui
   artifact "Legal & Deletion HTML\n/privacy /eula /tnc /account/delete" as legal_pages
-  component "Sync / Auth / 2FA API\n/v1/* (Dual-Mode, TOTP + 30d Trust,\nNative/Cookie Refresh, Reset, GDPR)" as api_sync
-  database "SQLite WAL\n/opt/easyssh/data/easyssh.db\n(incl. trusted_2fa_devices)" as sqlite_wal
+  component "Sync / Auth / 2FA API\n/v1/* (Dual-Mode, TOTP + 30d Trust,\n30d Scheduled Account Deletion,\nCancel Deletion & Hourly Purge)" as api_sync
+  database "SQLite WAL\n/opt/easyssh/data/easyssh.db\n(users, 30d deletion, trusted_2fa_devices)" as sqlite_wal
   database "Isolated KMS Key\n/opt/easyssh/secrets (chmod 400)" as kms_key
   component "Daily Cron (03:00 UTC)\nbackup-sqlite.sh (online backup)" as backup_cron
   database "DB Backups (14-day)\n/opt/easyssh/backups/*.db.gz (0600)" as backup_dir
@@ -59,6 +60,7 @@ package "Legacy Reference Stack (Intact Fallback)" {
 }
 
 user_win -[#2F81F7]-> ui_shared : Interacts (Desktop)
+ui_shared -[#F0883E]-> web_idb : Encrypted offline/sync cache (Web)
 ui_shared -[#9A6700]-> desktop_tauri : Tauri IPC (incl. vault_*)
 desktop_tauri -[#D29922]-> core_lib : Reuses crate
 desktop_tauri -[#F85149]-> dpapi : Encrypts creds/keys
