@@ -29,6 +29,13 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.EasySSH"
         android:usesCleartextTraffic="false">
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+        <meta-data
+            android:name="androidx.car.app.minCarApiLevel"
+            android:value="1" />
+
         <activity
             android:name="in.pranavakshit.easyssh.MainActivity"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard"
@@ -51,6 +58,16 @@
             android:name="in.pranavakshit.easyssh.services.KeepAliveService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Android Auto read-only server statistics dashboard (requires phone connection first) -->
+        <service
+            android:name="in.pranavakshit.easyssh.auto.EasySshCarAppService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="androidx.car.app.CarAppService" />
+                <category android:name="androidx.car.app.category.IOT" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

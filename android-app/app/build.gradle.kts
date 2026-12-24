@@ -61,6 +61,9 @@ dependencies {
     // Navigation
     implementation("androidx.navigation:navigation-compose:2.7.7")
 
+    // Android Auto (read-only template dashboard)
+    implementation("androidx.car.app:app:1.4.0")
+
     // SSHJ
     implementation("com.hierynomus:sshj:0.38.0")
     // SLF4J Android for SSHJ logging

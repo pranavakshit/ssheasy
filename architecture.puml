@@ -24,8 +24,10 @@ package "Android Native Client (in.pranavakshit.easyssh)" {
   component "Compose App (Kotlin)\nCanvas ANSI Terminal, SFTP,\nMonitor, Docker, Account, FLAG_SECURE" as android_app
   database "Android Keystore\nAES-256-GCM" as keystore
   component "KeepAliveService\n(Foreground Notification)" as keepalive
+  component "EasySshCarAppService\n(androidx.car.app Read-Only)" as auto_svc
   component "External RDP App\n(rdp:// Handoff)" as rdp_ext
 }
+actor "Android Auto\nHead Unit" as car_unit
 
 cloud "Cloudflare (Proxied TLS)" as cf
 
@@ -76,6 +78,8 @@ android_app -[#E3B341]-> keepalive : Keeps session alive
 android_app -[#58A6FF]-> target_ssh : Direct TCP SSHJ/SFTP/Ops
 android_app -[#F78166]-> rdp_ext : rdp:// Intent
 android_app -[#79C0FF]-> api_sync : Optional HTTPS Sync
+android_app -[#FF6E40]-> auto_svc : SessionHub stats
+auto_svc -[#00BFA5]-> car_unit : Read-only templates
 
 legacy_wpf -[#8250DF]-> target_ssh : Fallback WPF SSH
 legacy_wasm -[#1B7C83]-> legacy_proxy : WebSocket (legacy)

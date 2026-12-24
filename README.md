@@ -12,7 +12,7 @@ Evolved from [ssheasy.com](https://ssheasy.com) (`https://github.com/pranavakshi
 | **Shared UI (Desktop + Web)** | `easyssh-ui/` | React 18 + TypeScript + Vite + `@xterm/xterm` (Fit, Search, `http(s)://` WebLinks) + self-hosted `Inter` & `JetBrains Mono` (zero CDN egress) + `System / Light / Dark` theme engine |
 | **Windows Native App** | `easyssh-desktop/` | Tauri v2 + `russh` direct TCP + `russh-sftp` + Windows DPAPI + `direct-tcpip` tunnels + `mstsc.exe` XRDP handoff (`target/release/easyssh-desktop.exe`) |
 | **Web App & Sync/Relay Server** | `easyssh-server/` → `https://easyssh.pranavakshit.in` | Rust `axum` + `russh` + bundled SQLite WAL, deployed to **`/opt/easyssh`** on Oracle VM (`aarch64`) behind Nginx + Cloudflare + Certbot TLS |
-| **Android App** | `android-app/` (`in.pranavakshit.easyssh`) | Kotlin + Jetpack Compose, native `Canvas` ANSI terminal emulator (`TerminalBuffer` + `AnsiParser` + extra-key bar), Keystore AES-256-GCM, Foreground `KeepAliveService`, `FLAG_SECURE`, BouncyCastle Ed25519 & Argon2id |
+| **Android App** | `android-app/` (`in.pranavakshit.easyssh`) | Kotlin + Jetpack Compose, native `Canvas` ANSI terminal emulator (`TerminalBuffer` + `AnsiParser` + extra-key bar), Keystore AES-256-GCM, Foreground `KeepAliveService`, read-only multi-page **Android Auto** monitor (`androidx.car.app`), `FLAG_SECURE`, BouncyCastle Ed25519 & Argon2id |
 | **Legacy Fallback** | `EasySSH/`, `web/`, `proxy/` | Original WPF (`SSH.NET 2026.0.1`) and upstream Go/WASM reference kept intact |
 
 ## Feature Parity Overview

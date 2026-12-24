@@ -17,6 +17,7 @@ import `in`.pranavakshit.easyssh.data.StoredKeyRecord
 import `in`.pranavakshit.easyssh.security.CryptoManager
 import `in`.pranavakshit.easyssh.services.HandshakeStep
 import `in`.pranavakshit.easyssh.services.KeepAliveService
+import `in`.pranavakshit.easyssh.services.SessionHub
 import `in`.pranavakshit.easyssh.services.SshService
 import `in`.pranavakshit.easyssh.terminal.AnsiParser
 import `in`.pranavakshit.easyssh.terminal.TerminalBuffer
@@ -39,7 +40,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val keys = keyManager.keysFlow
     val preferences = prefsManager.flow
 
-    val sshService = SshService()
+    val sshService: SshService get() = SessionHub.sshService
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected = _isConnected.asStateFlow()
@@ -217,12 +218,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _activeProfile.value = profile
                 _rttMs.value = authMs
                 _isConnected.value = true
+                SessionHub.setConnected(profile, authMs)
                 runCatching { KeepAliveService.start(context, "${profile.name} (${profile.host})") }
                 loadFiles(".")
                 startTerminalSession()
                 onConnected()
                 val rtt = sshService.measureRttMs()
-                if (rtt > 0) _rttMs.value = rtt
+                if (rtt > 0) {
+                    _rttMs.value = rtt
+                    SessionHub.updateRtt(rtt)
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
                 _isConnected.value = false
@@ -339,6 +344,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnect() {
         sshService.disconnect()
+        SessionHub.clear()
         runCatching { KeepAliveService.stop(getApplication()) }
         _isConnected.value = false
         _activeProfile.value = null
