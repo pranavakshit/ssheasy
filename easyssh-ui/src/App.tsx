@@ -31,7 +31,9 @@ import { KeysView } from './views/KeysView';
 import { MonitorView } from './views/MonitorView';
 import { SettingsView } from './views/SettingsView';
 import { SftpView } from './views/SftpView';
+import { SnippetsView } from './views/SnippetsView';
 import { TerminalView } from './views/TerminalView';
+import { TunnelsView } from './views/TunnelsView';
 
 const DEFAULT_PREFS: AppPreferences = {
   themeMode: getStoredTheme(),
@@ -51,16 +53,6 @@ interface Toast {
 }
 
 const PHASE_COPY: Partial<Record<NavSection, { title: string; phase: string; desc: string }>> = {
-  tunnels: {
-    title: 'Tunnels & XRDP',
-    phase: 'Phase 6',
-    desc: 'Saved Local (-L), Remote (-R), and SOCKS5 (-D) port forwards, power actions with PROD gates, and XRDP remote desktop.',
-  },
-  snippets: {
-    title: 'Command Snippets',
-    phase: 'Phase 6',
-    desc: 'Grouped reusable commands with one-click insert or execute.',
-  },
   account: {
     title: 'Account & Encrypted Sync',
     phase: 'Phase 7',
@@ -330,6 +322,25 @@ export function App() {
               const cur = tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0];
               if (cur?.connected) {
                 transport.terminalWrite(cur.sessionId, cmd).catch(() => {});
+                setSection('terminal');
+              }
+            }}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'tunnels' && (
+          <TunnelsView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'snippets' && (
+          <SnippetsView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            onSendToTerminal={(txt) => {
+              const cur = tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0];
+              if (cur?.connected) {
+                transport.terminalWrite(cur.sessionId, txt).catch(() => {});
                 setSection('terminal');
               }
             }}

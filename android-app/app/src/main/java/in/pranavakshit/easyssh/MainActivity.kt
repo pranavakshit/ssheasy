@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Settings
@@ -37,6 +38,7 @@ import `in`.pranavakshit.easyssh.ui.screens.ContainersScreen
 import `in`.pranavakshit.easyssh.ui.screens.ExplorerScreen
 import `in`.pranavakshit.easyssh.ui.screens.KeysScreen
 import `in`.pranavakshit.easyssh.ui.screens.MonitorScreen
+import `in`.pranavakshit.easyssh.ui.screens.OpsExtrasScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfileEditorScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfilesScreen
 import `in`.pranavakshit.easyssh.ui.screens.SettingsScreen
@@ -207,6 +209,12 @@ fun ConnectedScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
                 )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.MoreHoriz, contentDescription = "Ops") },
+                    label = { Text("Ops") },
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
+                )
             }
         },
     ) { padding ->
@@ -215,7 +223,8 @@ fun ConnectedScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                 0 -> TerminalScreen(viewModel = viewModel, onDisconnect = onDisconnect)
                 1 -> ExplorerScreen(viewModel = viewModel, onDisconnect = onDisconnect)
                 2 -> MonitorScreen(viewModel = viewModel)
-                else -> ContainersScreen(viewModel = viewModel, onOpenShell = { selectedTab = 0 })
+                3 -> ContainersScreen(viewModel = viewModel, onOpenShell = { selectedTab = 0 })
+                else -> OpsExtrasScreen(viewModel = viewModel, onOpenTerminal = { selectedTab = 0 })
             }
         }
     }

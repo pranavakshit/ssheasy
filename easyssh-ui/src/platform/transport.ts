@@ -74,6 +74,10 @@ export interface EasySshTransport {
   opsPowerAction(sessionId: string, action: 'reboot' | 'shutdown', useSudo: boolean): Promise<string>;
   opsXrdpStatus(sessionId: string): Promise<string>;
   opsExecRaw(sessionId: string, command: string): Promise<string>;
+  startLocalTunnel(sessionId: string, bindHost: string, localPort: number, remoteHost: string, remotePort: number): Promise<{ tunnelId: string; localPort: number; remoteHost: string; remotePort: number }>;
+  stopLocalTunnel(tunnelId: string): Promise<void>;
+  listActiveTunnels(): Promise<Array<{ tunnelId: string; sessionId: string; bindAddr: string; localPort: number; remoteHost: string; remotePort: number }>>;
+  launchMstsc(localPort: number): Promise<void>;
 }
 
 interface TauriInternals {
@@ -162,6 +166,11 @@ function createTauriTransport(): EasySshTransport {
     opsPowerAction: (sessionId, action, useSudo) => invoke('ops_power_action', { sessionId, action, useSudo }),
     opsXrdpStatus: (sessionId) => invoke('ops_xrdp_status', { sessionId }),
     opsExecRaw: (sessionId, command) => invoke('ops_exec_raw', { sessionId, command }),
+    startLocalTunnel: (sessionId, bindHost, localPort, remoteHost, remotePort) =>
+      invoke('start_local_tunnel', { sessionId, bindHost, localPort, remoteHost, remotePort }),
+    stopLocalTunnel: (tunnelId) => invoke('stop_local_tunnel', { tunnelId }),
+    listActiveTunnels: () => invoke('list_active_tunnels'),
+    launchMstsc: (localPort) => invoke('launch_mstsc', { localPort }),
   };
 }
 
@@ -479,6 +488,16 @@ function createWebTransport(): EasySshTransport {
     },
     async opsExecRaw() {
       throw new Error('Exec relay goes live in Phase 7.');
+    },
+    async startLocalTunnel() {
+      throw new Error('Browsers cannot bind local TCP sockets — copy the OpenSSH command shown or use EasySSH Desktop/Android.');
+    },
+    async stopLocalTunnel() {},
+    async listActiveTunnels() {
+      return [];
+    },
+    async launchMstsc() {
+      throw new Error('Download the .rdp file on Web or use EasySSH Desktop to launch mstsc.exe.');
     },
   };
 }

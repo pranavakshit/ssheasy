@@ -4,6 +4,7 @@ mod session;
 mod sftp;
 mod ssh;
 mod store;
+mod tunnels;
 
 use easyssh_core::models::{
     AppPreferences, ConnectionProfile, KnownHostEntry, ProcessInfo, SecurityPosture, SystemdUnit,
@@ -15,11 +16,13 @@ use session::{DiagnosticsResult, OpenSessionResult, SessionManager};
 use std::sync::Arc;
 use store::{AppStore, ProfileDraft, StoredKeySummary};
 use tauri::{AppHandle, Manager, State, Theme};
+use tunnels::{ActiveTunnelInfo, TunnelManager};
 
 struct AppState {
     store: Arc<AppStore>,
     sessions: Arc<SessionManager>,
     monitor: Arc<MonitorState>,
+    tunnels: Arc<TunnelManager>,
 }
 
 #[tauri::command]
@@ -456,15 +459,54 @@ async fn ops_exec_raw(
     state.sessions.exec_command(&session_id, &command, 60).await
 }
 
+#[tauri::command]
+async fn start_local_tunnel(
+    state: State<'_, AppState>,
+    session_id: String,
+    bind_host: String,
+    local_port: u16,
+    remote_host: String,
+    remote_port: u16,
+) -> Result<ActiveTunnelInfo, String> {
+    state
+        .tunnels
+        .start_local_forward(
+            state.sessions.clone(),
+            &session_id,
+            &bind_host,
+            local_port,
+            &remote_host,
+            remote_port,
+        )
+        .await
+}
+
+#[tauri::command]
+fn stop_local_tunnel(state: State<'_, AppState>, tunnel_id: String) -> Result<(), String> {
+    state.tunnels.stop(&tunnel_id)
+}
+
+#[tauri::command]
+fn list_active_tunnels(state: State<'_, AppState>) -> Vec<ActiveTunnelInfo> {
+    state.tunnels.list()
+}
+
+#[tauri::command]
+fn launch_mstsc(local_port: u16) -> Result<(), String> {
+    tunnels::launch_mstsc(local_port)
+}
+
 pub fn run() {
     let store = Arc::new(AppStore::load().expect("failed to initialize EasySSH local store"));
     let sessions = Arc::new(SessionManager::default());
     let monitor = Arc::new(MonitorState::default());
+    let tunnels = Arc::new(TunnelManager::default());
     tauri::Builder::default()
         .manage(AppState {
             store,
             sessions,
             monitor,
+            tunnels,
         })
         .invoke_handler(tauri::generate_handler![
             list_profiles,
@@ -515,6 +557,10 @@ pub fn run() {
             ops_power_action,
             ops_xrdp_status,
             ops_exec_raw,
+            start_local_tunnel,
+            stop_local_tunnel,
+            list_active_tunnels,
+            launch_mstsc,
         ])
         .run(tauri::generate_context!())
         .expect("error while running EasySSH desktop application");
