@@ -21,6 +21,8 @@ pub struct UserRow {
     pub last_totp_step: i64,
     pub recovery_mode: String,
     pub created_at: String,
+    pub deletion_requested_at: Option<String>,
+    pub deletion_scheduled_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,7 +69,9 @@ impl Db {
                  totp_enabled INTEGER NOT NULL DEFAULT 0,
                  last_totp_step INTEGER NOT NULL DEFAULT 0,
                  recovery_mode TEXT NOT NULL DEFAULT 'easy_recovery',
-                 created_at TEXT NOT NULL
+                 created_at TEXT NOT NULL,
+                 deletion_requested_at TEXT,
+                 deletion_scheduled_at TEXT
              );
              CREATE TABLE IF NOT EXISTS vaults (
                  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -129,6 +133,20 @@ impl Db {
              CREATE INDEX IF NOT EXISTS idx_trusted_2fa_user ON trusted_2fa_devices(user_id);",
         )
         .map_err(|e| format!("Schema init failed: {e}"))?;
+        for col in ["deletion_requested_at", "deletion_scheduled_at"] {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(users)")
+                .map_err(|e| format!("Column probe failed: {e}"))?;
+            let existing: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| format!("Column list failed: {e}"))?
+                .filter_map(Result::ok)
+                .collect();
+            if !existing.iter().any(|c| c == col) {
+                conn.execute(&format!("ALTER TABLE users ADD COLUMN {col} TEXT"), [])
+                    .map_err(|e| format!("Alter users.{col} failed: {e}"))?;
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -158,13 +176,15 @@ impl Db {
             last_totp_step: 0,
             recovery_mode: recovery_mode.to_string(),
             created_at: now,
+            deletion_requested_at: None,
+            deletion_scheduled_at: None,
         })
     }
 
     pub fn get_user_by_email(&self, email: &str) -> Result<Option<UserRow>, String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, email, password_hash, totp_secret_enc, totp_enabled, last_totp_step, recovery_mode, created_at FROM users WHERE email=?1",
+            "SELECT id, email, password_hash, totp_secret_enc, totp_enabled, last_totp_step, recovery_mode, created_at, deletion_requested_at, deletion_scheduled_at FROM users WHERE email=?1",
             params![email],
             |r| {
                 Ok(UserRow {
@@ -176,6 +196,8 @@ impl Db {
                     last_totp_step: r.get(5)?,
                     recovery_mode: r.get(6)?,
                     created_at: r.get(7)?,
+                    deletion_requested_at: r.get(8)?,
+                    deletion_scheduled_at: r.get(9)?,
                 })
             },
         )
@@ -186,7 +208,7 @@ impl Db {
     pub fn get_user_by_id(&self, id: &str) -> Result<Option<UserRow>, String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, email, password_hash, totp_secret_enc, totp_enabled, last_totp_step, recovery_mode, created_at FROM users WHERE id=?1",
+            "SELECT id, email, password_hash, totp_secret_enc, totp_enabled, last_totp_step, recovery_mode, created_at, deletion_requested_at, deletion_scheduled_at FROM users WHERE id=?1",
             params![id],
             |r| {
                 Ok(UserRow {
@@ -198,6 +220,8 @@ impl Db {
                     last_totp_step: r.get(5)?,
                     recovery_mode: r.get(6)?,
                     created_at: r.get(7)?,
+                    deletion_requested_at: r.get(8)?,
+                    deletion_scheduled_at: r.get(9)?,
                 })
             },
         )
@@ -602,6 +626,61 @@ impl Db {
         tx.execute("DELETE FROM vaults WHERE user_id=?1", params![user_id])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Marks an account for deletion `days` from now and clears existing sessions/2FA trusts.
+    pub fn schedule_account_deletion(&self, user_id: &str, days: i64) -> Result<(String, String), String> {
+        let now = Utc::now();
+        let req_at = now.to_rfc3339();
+        let sched_at = (now + chrono::Duration::days(days)).to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE users SET deletion_requested_at=?1, deletion_scheduled_at=?2 WHERE id=?3",
+            params![req_at, sched_at, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM refresh_sessions WHERE user_id=?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM trusted_2fa_devices WHERE user_id=?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((req_at, sched_at))
+    }
+
+    pub fn cancel_account_deletion(&self, user_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE users SET deletion_requested_at=NULL, deletion_scheduled_at=NULL WHERE id=?1",
+            params![user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn hard_delete_expired_accounts(&self) -> Result<usize, String> {
+        let now = Utc::now();
+        let pending: Vec<(String, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, deletion_scheduled_at FROM users WHERE deletion_scheduled_at IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+        let mut deleted = 0usize;
+        for (uid, sched_str) in pending {
+            let is_due = chrono::DateTime::parse_from_rfc3339(&sched_str)
+                .map(|dt| dt.with_timezone(&Utc) <= now)
+                .unwrap_or(false);
+            if is_due {
+                self.hard_delete_account(&uid)?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
     }
 
     /// Transactional GDPR / DPDP hard delete removing every row associated with `user_id`.

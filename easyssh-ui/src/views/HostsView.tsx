@@ -27,14 +27,19 @@ import type {
   EnvTag,
   OpenSessionResult,
   StoredKeySummary,
+  TerminalTabSession,
 } from '../platform/types';
 import { getTransport } from '../platform/transport';
 
 interface HostsViewProps {
   profiles: ConnectionProfile[];
   keys: StoredKeySummary[];
+  tabs?: TerminalTabSession[];
+  recycleCount?: number;
   onRefresh: () => Promise<void>;
   onOpenTerminal: (profile: ConnectionProfile, trustHostKey?: boolean) => Promise<OpenSessionResult>;
+  onDisconnectProfile?: (profileId: string) => Promise<void>;
+  onOpenRecycleBin?: () => void;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -63,7 +68,17 @@ function blankProfile(): ConnectionProfile {
   };
 }
 
-export function HostsView({ profiles, keys, onRefresh, onOpenTerminal, onToast }: HostsViewProps) {
+export function HostsView({
+  profiles,
+  keys,
+  tabs = [],
+  recycleCount = 0,
+  onRefresh,
+  onOpenTerminal,
+  onDisconnectProfile,
+  onOpenRecycleBin,
+  onToast,
+}: HostsViewProps) {
   const transport = getTransport();
   const [search, setSearch] = useState('');
   const [groupFilter, setGroupFilter] = useState<string>('ALL');
@@ -273,7 +288,7 @@ export function HostsView({ profiles, keys, onRefresh, onOpenTerminal, onToast }
               : 'In-memory Web session vault (zero browser storage egress)'}
           </p>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <input
             ref={fileInputRef}
             type="file"
@@ -281,6 +296,12 @@ export function HostsView({ profiles, keys, onRefresh, onOpenTerminal, onToast }
             hidden
             onChange={handleImportFile}
           />
+          {onOpenRecycleBin && (
+            <button type="button" className="btn" onClick={onOpenRecycleBin}>
+              <Trash2 size={15} />
+              Recycle Bin{recycleCount > 0 ? ` (${recycleCount})` : ''}
+            </button>
+          )}
           <button type="button" className="btn" onClick={handleImportClick}>
             <FileUp size={15} />
             Import SSH config
@@ -433,6 +454,17 @@ export function HostsView({ profiles, keys, onRefresh, onOpenTerminal, onToast }
                   <Plug size={13} />
                   Connect
                 </button>
+                {onDisconnectProfile &&
+                  tabs.some((t) => t.profile.id === p.id && t.connected) && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => onDisconnectProfile(p.id)}
+                    >
+                      <XCircle size={13} />
+                      Disconnect
+                    </button>
+                  )}
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -746,8 +778,8 @@ export function HostsView({ profiles, keys, onRefresh, onOpenTerminal, onToast }
         {deleteTarget && (
           <>
             <p style={{ margin: 0 }}>
-              Delete <strong>{deleteTarget.name}</strong> (<code>{deleteTarget.host}</code>)? This removes the
-              profile and its saved credentials from this device.
+              Move <strong>{deleteTarget.name}</strong> (<code>{deleteTarget.host}</code>) to the Recycle
+              Bin? Deleted hosts remain recoverable for <strong>30 days</strong>.
             </p>
             {deleteTarget.envTag === 'prod' && (
               <>

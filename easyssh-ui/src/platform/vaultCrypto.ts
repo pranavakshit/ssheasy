@@ -316,3 +316,284 @@ export async function decryptCloudVaultPull(
     kek.fill(0);
   }
 }
+
+class CanonicalByteWriter {
+  private chunks: Uint8Array[] = [];
+  private total = 0;
+
+  writeRaw(bytes: Uint8Array) {
+    this.chunks.push(bytes);
+    this.total += bytes.byteLength;
+  }
+
+  writeU32(val: number) {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, val >>> 0, false);
+    this.writeRaw(b);
+  }
+
+  writeBool(b: boolean) {
+    this.writeRaw(new Uint8Array([b ? 1 : 0]));
+  }
+
+  writeOptStr(s: string | null | undefined) {
+    if (s == null) {
+      this.writeRaw(new Uint8Array([0xff, 0xff, 0xff, 0xff]));
+      return;
+    }
+    const bytes = enc.encode(s);
+    this.writeU32(bytes.byteLength);
+    this.writeRaw(bytes);
+  }
+
+  finish(): Uint8Array {
+    const out = new Uint8Array(this.total);
+    let offset = 0;
+    for (const c of this.chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  }
+}
+
+function optNonEmpty(v: unknown): string | null {
+  return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
+export async function computeCanonicalVaultHash(vaultInput: string | Record<string, unknown>): Promise<string> {
+  const root =
+    typeof vaultInput === 'string'
+      ? (JSON.parse(vaultInput) as Record<string, unknown>)
+      : vaultInput;
+
+  const w = new CanonicalByteWriter();
+  w.writeRaw(enc.encode('EASYSSH-VAULT-CANON-V1\0'));
+
+  const purgedProfileIds = new Set<string>();
+  const rawProfiles = Array.isArray(root.profiles) ? root.profiles : [];
+  const profiles: Array<{
+    id: string;
+    deleted: boolean;
+    purged: boolean;
+    name: string;
+    host: string;
+    port: number;
+    username: string;
+    authMethod: string;
+    group: string;
+    envTag: string;
+    notes: string;
+    jumpHostId: string | null;
+    useSudoForOps: boolean;
+    keyId: string | null;
+    privateKeyPath: string;
+    macAddress: string | null;
+    keepXrdpRunning: boolean;
+  }> = [];
+
+  for (const item of rawProfiles) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Record<string, unknown>;
+    const id = typeof p.id === 'string' ? p.id : '';
+    if (!id) continue;
+    const purged = Boolean(p.purged);
+    const deleted = Boolean(p.deleted) || purged;
+    if (purged) {
+      purgedProfileIds.add(id);
+      profiles.push({
+        id,
+        deleted: true,
+        purged: true,
+        name: '',
+        host: '',
+        port: 22,
+        username: '',
+        authMethod: 'private_key',
+        group: '',
+        envTag: 'dev',
+        notes: '',
+        jumpHostId: null,
+        useSudoForOps: false,
+        keyId: null,
+        privateKeyPath: '',
+        macAddress: null,
+        keepXrdpRunning: false,
+      });
+    } else {
+      profiles.push({
+        id,
+        deleted,
+        purged: false,
+        name: typeof p.name === 'string' ? p.name : '',
+        host: typeof p.host === 'string' ? p.host : '',
+        port: typeof p.port === 'number' ? p.port : 22,
+        username: typeof p.username === 'string' ? p.username : '',
+        authMethod: typeof p.authMethod === 'string' ? p.authMethod : 'private_key',
+        group: typeof p.group === 'string' ? p.group : '',
+        envTag: typeof p.envTag === 'string' ? p.envTag.toLowerCase() : 'dev',
+        notes: typeof p.notes === 'string' ? p.notes : '',
+        jumpHostId: optNonEmpty(p.jumpHostId),
+        useSudoForOps: Boolean(p.useSudoForOps),
+        keyId: optNonEmpty(p.keyId),
+        privateKeyPath: typeof p.privateKeyPath === 'string' ? p.privateKeyPath : '',
+        macAddress: optNonEmpty(p.macAddress),
+        keepXrdpRunning: Boolean(p.keepXrdpRunning),
+      });
+    }
+  }
+  profiles.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  w.writeU32(profiles.length);
+  for (const p of profiles) {
+    w.writeOptStr(p.id);
+    w.writeBool(p.deleted);
+    w.writeBool(p.purged);
+    w.writeOptStr(p.name);
+    w.writeOptStr(p.host);
+    w.writeU32(p.port);
+    w.writeOptStr(p.username);
+    w.writeOptStr(p.authMethod);
+    w.writeOptStr(p.group);
+    w.writeOptStr(p.envTag);
+    w.writeOptStr(p.notes);
+    w.writeOptStr(p.jumpHostId);
+    w.writeBool(p.useSudoForOps);
+    w.writeOptStr(p.keyId);
+    w.writeOptStr(p.privateKeyPath);
+    w.writeOptStr(p.macAddress);
+    w.writeBool(p.keepXrdpRunning);
+  }
+
+  const secrets: Array<[string, string | null, string | null]> = [];
+  if (Array.isArray(root.secrets)) {
+    for (const item of root.secrets) {
+      if (!item || typeof item !== 'object') continue;
+      const s = item as Record<string, unknown>;
+      const pid = typeof s.profileId === 'string' ? s.profileId : '';
+      if (!pid || purgedProfileIds.has(pid)) continue;
+      const pw = optNonEmpty(s.password);
+      const pp = optNonEmpty(s.passphrase);
+      if (pw !== null || pp !== null) secrets.push([pid, pw, pp]);
+    }
+  } else if (root.secrets && typeof root.secrets === 'object') {
+    for (const [pid, val] of Object.entries(root.secrets as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object' || purgedProfileIds.has(pid)) continue;
+      const s = val as Record<string, unknown>;
+      const pw = optNonEmpty(s.password);
+      const pp = optNonEmpty(s.passphrase);
+      if (pw !== null || pp !== null) secrets.push([pid, pw, pp]);
+    }
+  }
+  secrets.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  w.writeU32(secrets.length);
+  for (const [pid, pw, pp] of secrets) {
+    w.writeOptStr(pid);
+    w.writeOptStr(pw);
+    w.writeOptStr(pp);
+  }
+
+  const rawKeys = Array.isArray(root.keys) ? root.keys : [];
+  const keys: Array<{
+    id: string;
+    deleted: boolean;
+    purged: boolean;
+    name: string;
+    keyType: string;
+    privatePem: string;
+    publicKey: string;
+    passphrase: string | null;
+  }> = [];
+  for (const item of rawKeys) {
+    if (!item || typeof item !== 'object') continue;
+    const k = item as Record<string, unknown>;
+    const id = typeof k.id === 'string' ? k.id : '';
+    if (!id) continue;
+    const purged = Boolean(k.purged);
+    const deleted = Boolean(k.deleted) || purged;
+    if (purged) {
+      keys.push({
+        id,
+        deleted: true,
+        purged: true,
+        name: '',
+        keyType: '',
+        privatePem: '',
+        publicKey: '',
+        passphrase: null,
+      });
+    } else {
+      keys.push({
+        id,
+        deleted,
+        purged: false,
+        name: typeof k.name === 'string' ? k.name : '',
+        keyType: typeof k.keyType === 'string' ? k.keyType : '',
+        privatePem: typeof k.privatePem === 'string' ? k.privatePem : '',
+        publicKey: typeof k.publicKey === 'string' ? k.publicKey : '',
+        passphrase: optNonEmpty(k.passphrase),
+      });
+    }
+  }
+  keys.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  w.writeU32(keys.length);
+  for (const k of keys) {
+    w.writeOptStr(k.id);
+    w.writeBool(k.deleted);
+    w.writeBool(k.purged);
+    w.writeOptStr(k.name);
+    w.writeOptStr(k.keyType);
+    w.writeOptStr(k.privatePem);
+    w.writeOptStr(k.publicKey);
+    w.writeOptStr(k.passphrase);
+  }
+
+  const digest = await crypto.subtle.digest('SHA-256', toArrayBuffer(w.finish()));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function summarizeVaultJson(
+  rawJson: string,
+  fallbackUtc?: string | null,
+): Promise<{
+  hash: string;
+  activeHosts: number;
+  activeKeys: number;
+  recycleBinCount: number;
+  savedAtUtc?: string | null;
+  savedTzOffsetMinutes?: number | null;
+  savedTzName?: string | null;
+}> {
+  const root = JSON.parse(rawJson) as Record<string, unknown>;
+  const hash = await computeCanonicalVaultHash(root);
+  let activeHosts = 0;
+  let recycleBinCount = 0;
+  for (const item of Array.isArray(root.profiles) ? root.profiles : []) {
+    const p = item as Record<string, unknown>;
+    if (!p.purged && !p.deleted) activeHosts++;
+    else if (p.deleted && !p.purged) recycleBinCount++;
+  }
+  let activeKeys = 0;
+  for (const item of Array.isArray(root.keys) ? root.keys : []) {
+    const k = item as Record<string, unknown>;
+    if (!k.purged && !k.deleted) activeKeys++;
+    else if (k.deleted && !k.purged) recycleBinCount++;
+  }
+  const savedAtUtc =
+    typeof root.savedAtUtc === 'string'
+      ? root.savedAtUtc
+      : typeof root.exportedAt === 'string'
+        ? root.exportedAt
+        : fallbackUtc ?? null;
+  const savedTzOffsetMinutes =
+    typeof root.savedTzOffsetMinutes === 'number' ? root.savedTzOffsetMinutes : null;
+  const savedTzName = typeof root.savedTzName === 'string' ? root.savedTzName : null;
+  return {
+    hash,
+    activeHosts,
+    activeKeys,
+    recycleBinCount,
+    savedAtUtc,
+    savedTzOffsetMinutes,
+    savedTzName,
+  };
+}

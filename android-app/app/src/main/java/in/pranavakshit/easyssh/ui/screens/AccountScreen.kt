@@ -37,6 +37,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto
 import `in`.pranavakshit.easyssh.security.QrCodeHelper
+import `in`.pranavakshit.easyssh.ui.AndroidSyncStage
 import `in`.pranavakshit.easyssh.ui.MainViewModel
 import `in`.pranavakshit.easyssh.ui.theme.LocalEasySSHColors
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +50,7 @@ fun AccountScreen(
     viewModel: MainViewModel,
     fullScreenGate: Boolean = false,
     onContinueOffline: (() -> Unit)? = null,
+    onOpenRecycleBin: () -> Unit = {},
 ) {
     val prefs by viewModel.preferences.collectAsState()
     val apiBase = prefs.syncServerUrl.trimEnd('/')
@@ -70,6 +72,12 @@ fun AccountScreen(
     val backupCodes by viewModel.backupCodes.collectAsState()
     val busy by viewModel.authBusy.collectAsState()
     val authMessage by viewModel.authMessage.collectAsState()
+    val syncStage by viewModel.syncStage.collectAsState()
+    val lastSyncedAtUtc by viewModel.lastSyncedAtUtc.collectAsState()
+    val syncError by viewModel.syncError.collectAsState()
+    val recycleProfiles by viewModel.recycleProfiles.collectAsState()
+    val recycleKeys by viewModel.recycleKeys.collectAsState()
+    val recycleCount = recycleProfiles.size + recycleKeys.size
 
     var authTab by remember { mutableStateOf("login") } // login | register | forgot | reset
     var email by remember { mutableStateOf("") }
@@ -414,27 +422,54 @@ fun AccountScreen(
                         Column(modifier = Modifier.padding(14.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("Signed in as $signedInEmail", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Mode: $recoveryMode · Vault: v$vaultVersion · Snapshots: $snapshotCount/10",
+                                "Mode: $recoveryMode · Vault: v$vaultVersion · Snapshots: $snapshotCount/10 · Status: ${syncStage.name.lowercase()}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            lastSyncedAtUtc?.let { ts ->
+                                Text(
+                                    "Last synced: ${CrossPlatformVaultCrypto.formatAtOffset(ts, CrossPlatformVaultCrypto.currentTzOffsetMinutes(), CrossPlatformVaultCrypto.currentTzName())}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            syncError?.let { err ->
+                                Text(err, style = MaterialTheme.typography.bodySmall, color = extra.danger)
+                            }
+                            if (syncStage == AndroidSyncStage.NEEDS_UNLOCK) {
+                                Text(
+                                    "Enter your account password once below to unlock automatic encrypted cloud sync.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = extra.warning,
+                                )
+                            }
                             OutlinedTextField(
                                 value = vaultPass,
                                 onValueChange = { viewModel.setVaultPass(it) },
-                                label = { Text("Vault Encryption Password (RAM only)") },
+                                label = { Text("Vault Encryption Password (only needed to unlock/override)") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
+                                    enabled = !isBusy && syncStage != AndroidSyncStage.SYNCING,
+                                    onClick = {
+                                        if (vaultPass.isNotEmpty()) viewModel.unlockAndSync(vaultPass)
+                                        else viewModel.syncNow("manual")
+                                    },
+                                ) { Text(if (syncStage == AndroidSyncStage.SYNCING) "Syncing…" else "Sync Now") }
+                                OutlinedButton(
                                     enabled = !isBusy && vaultPass.isNotEmpty(),
                                     onClick = { viewModel.pushCloudVault() },
-                                ) { Text("Push Vault") }
+                                ) { Text("Force Push") }
                                 OutlinedButton(
                                     enabled = !isBusy && vaultPass.isNotEmpty(),
                                     onClick = { viewModel.pullCloudVault() },
-                                ) { Text("Pull & Restore") }
+                                ) { Text("Force Pull") }
+                                OutlinedButton(onClick = onOpenRecycleBin) {
+                                    Text("Recycle Bin${if (recycleCount > 0) " ($recycleCount)" else ""}")
+                                }
                             }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 val nextMode = if (recoveryMode == "zero_knowledge") "easy_recovery" else "zero_knowledge"
@@ -462,7 +497,7 @@ fun AccountScreen(
                             Button(
                                 colors = ButtonDefaults.buttonColors(containerColor = extra.danger),
                                 onClick = { viewModel.deleteAccountPermanently() },
-                            ) { Text("Delete Account Permanently") }
+                            ) { Text("Schedule Account Deletion (30d)") }
                         }
                     }
                 } else {

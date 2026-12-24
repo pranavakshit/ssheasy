@@ -23,6 +23,7 @@ import {
 } from './sshKeygen';
 import type {
   AppPreferences,
+  CloudVaultPreview,
   ConnectionProfile,
   ContainerListResult,
   DataDirStatus,
@@ -33,20 +34,37 @@ import type {
   OpenSessionResult,
   ProcessInfo,
   ProfileDraft,
+  RecycleBinItem,
   SecurityPosture,
   SftpListResult,
   StoredKeySummary,
+  SyncStatusDto,
   SystemdUnit,
   TestConnectResult,
   ThemeMode,
 } from './types';
-import { webState, exportWebVaultPayload, mergeWebVaultPayload, type VaultPayload } from './webVaultState';
+import {
+  clearWebInMemoryAndCache,
+  currentTzInfo,
+  exportWebVaultPayload,
+  flushWebSecureCache,
+  hydrateWebSecureCacheOnce,
+  listWebRecycleBin,
+  mergeWebVaultPayload,
+  pruneExpiredWebTombstones,
+  replaceWebVaultPayload,
+  touchWebLocalChange,
+  webState,
+  type VaultPayload,
+} from './webVaultState';
+import { webSecureCache } from './webSecureCache';
 import {
   buildCloudVaultPush,
   decryptCloudVaultPull,
   exportEncryptedBackup,
   generateRecoveryKey,
   importEncryptedBackup,
+  summarizeVaultJson,
   type BackupFileEnvelope,
   type CloudVaultPushBody,
 } from './vaultCrypto';
@@ -56,10 +74,15 @@ export interface EasySshTransport {
   listProfiles(): Promise<ConnectionProfile[]>;
   saveProfile(draft: ProfileDraft): Promise<ConnectionProfile>;
   deleteProfile(id: string): Promise<void>;
+  restoreProfile(id: string): Promise<void>;
+  purgeProfile(id: string): Promise<void>;
   listKeys(): Promise<StoredKeySummary[]>;
   generateEd25519Key(name: string, passphrase?: string): Promise<StoredKeySummary>;
   importKey(name: string, privatePem: string, publicKey: string, passphrase?: string): Promise<StoredKeySummary>;
   deleteKey(id: string): Promise<void>;
+  restoreKey(id: string): Promise<void>;
+  purgeKey(id: string): Promise<void>;
+  listRecycleBin(): Promise<RecycleBinItem[]>;
   deployPublicKey(keyId: string, profileId: string, passwordOverride?: string): Promise<string>;
   importSshConfig(rawText?: string): Promise<ConnectionProfile[]>;
   listKnownHosts(): Promise<KnownHostEntry[]>;
@@ -129,6 +152,25 @@ export interface EasySshTransport {
     email: string,
     password: string,
   ): Promise<number>;
+  syncGetStatus(): Promise<SyncStatusDto>;
+  syncGetSecret(): Promise<string | null>;
+  syncSetSecret(secret: string | null): Promise<void>;
+  syncDecryptCloudPreview(
+    vaultDto: {
+      ciphertextB64: string;
+      nonceB64: string;
+      kdfSaltB64: string;
+      clientWrappedDekB64: string;
+      updatedAt?: string;
+    },
+    email: string,
+    password: string,
+  ): Promise<CloudVaultPreview>;
+  syncApplyCloudPayload(payloadJson: string, cloudVersion: number): Promise<number>;
+  syncMarkPushed(hash: string, cloudVersion: number): Promise<void>;
+  syncFlushLocal(): Promise<void>;
+  onExitRequested(cb: () => void): Promise<() => void>;
+  confirmAppExit(): Promise<void>;
 }
 
 interface TauriInternals {
@@ -154,12 +196,17 @@ function createTauriTransport(): EasySshTransport {
     listProfiles: () => invoke('list_profiles'),
     saveProfile: (draft) => invoke('save_profile', { draft }),
     deleteProfile: (id) => invoke('delete_profile', { id }),
+    restoreProfile: (id) => invoke('restore_profile', { id }),
+    purgeProfile: (id) => invoke('purge_profile', { id }),
     listKeys: () => invoke('list_keys'),
     generateEd25519Key: (name, passphrase) =>
       invoke('generate_ed25519_key', { name, passphrase: passphrase || null }),
     importKey: (name, privatePem, publicKey, passphrase) =>
       invoke('import_key', { name, privatePem, publicKey, passphrase: passphrase || null }),
     deleteKey: (id) => invoke('delete_key', { id }),
+    restoreKey: (id) => invoke('restore_key', { id }),
+    purgeKey: (id) => invoke('purge_key', { id }),
+    listRecycleBin: () => invoke('list_recycle_bin'),
     deployPublicKey: (keyId, profileId, passwordOverride) =>
       invoke('deploy_public_key', { keyId, profileId, passwordOverride: passwordOverride || null }),
     importSshConfig: (rawText) => invoke('import_ssh_config', { rawText: rawText ?? null }),
@@ -239,6 +286,29 @@ function createTauriTransport(): EasySshTransport {
         email,
         password,
       }),
+    syncGetStatus: () => invoke('sync_get_status'),
+    syncGetSecret: () => invoke('sync_get_secret'),
+    syncSetSecret: (secret) =>
+      invoke('sync_set_secret', { secret, tzName: currentTzInfo().tzName }),
+    syncDecryptCloudPreview: (vaultDto, email, password) =>
+      invoke('sync_decrypt_cloud_preview', {
+        ciphertextB64: vaultDto.ciphertextB64,
+        nonceB64: vaultDto.nonceB64,
+        kdfSaltB64: vaultDto.kdfSaltB64,
+        clientWrappedDekB64: vaultDto.clientWrappedDekB64,
+        email,
+        password,
+        serverUpdatedAt: vaultDto.updatedAt ?? null,
+      }),
+    syncApplyCloudPayload: (payloadJson, cloudVersion) =>
+      invoke('sync_apply_cloud_payload', { payloadJson, cloudVersion }),
+    syncMarkPushed: (hash, cloudVersion) => invoke('sync_mark_pushed', { hash, cloudVersion }),
+    syncFlushLocal: () => invoke('sync_flush_local'),
+    onExitRequested: async (cb) => {
+      const { listen } = await import('@tauri-apps/api/event');
+      return listen('easyssh-exit-requested', () => cb());
+    },
+    confirmAppExit: () => invoke('confirm_app_exit'),
   };
 }
 
@@ -606,16 +676,21 @@ function createWebTransport(): EasySshTransport {
   return {
     isDesktop: false,
     async listProfiles() {
+      await hydrateWebSecureCacheOnce();
+      pruneExpiredWebTombstones();
       return [...webState.profiles.values()]
-        .filter((p) => !p.deleted)
+        .filter((p) => !p.deleted && !p.purged)
         .sort((a, b) => (b.lastConnected || '').localeCompare(a.lastConnected || ''));
     },
     async saveProfile(draft) {
+      await hydrateWebSecureCacheOnce();
       const saved: ConnectionProfile = {
         ...draft.profile,
         id: draft.profile.id || crypto.randomUUID(),
         updatedAt: new Date().toISOString(),
         deleted: false,
+        deletedAt: null,
+        purged: false,
       };
       webState.profiles.set(saved.id, saved);
       const prevSec = webState.secrets.get(saved.id) ?? {};
@@ -623,25 +698,68 @@ function createWebTransport(): EasySshTransport {
         password: draft.password || prevSec.password,
         passphrase: draft.passphrase || prevSec.passphrase,
       });
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
       return saved;
     },
     async deleteProfile(id) {
-      webState.profiles.delete(id);
+      await hydrateWebSecureCacheOnce();
+      const existing = webState.profiles.get(id);
+      if (existing) {
+        const now = new Date().toISOString();
+        existing.deleted = true;
+        existing.deletedAt = now;
+        existing.updatedAt = now;
+        existing.purged = false;
+      }
+      pruneExpiredWebTombstones();
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
+    },
+    async restoreProfile(id) {
+      await hydrateWebSecureCacheOnce();
+      const existing = webState.profiles.get(id);
+      if (existing && !existing.purged) {
+        existing.deleted = false;
+        existing.deletedAt = null;
+        existing.updatedAt = new Date().toISOString();
+      }
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
+    },
+    async purgeProfile(id) {
+      await hydrateWebSecureCacheOnce();
+      const existing = webState.profiles.get(id);
+      const now = new Date().toISOString();
+      if (existing) {
+        existing.deleted = true;
+        existing.purged = true;
+        existing.deletedAt = now;
+        existing.updatedAt = now;
+      }
       webState.secrets.delete(id);
+      pruneExpiredWebTombstones();
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
     },
     async listKeys() {
-      return [...webState.keys.values()].map((k) => ({
-        id: k.id,
-        name: k.name,
-        keyType: k.keyType,
-        publicKey: k.publicKey,
-        hasPassphrase: Boolean(k.passphrase),
-        fingerprint: k.fingerprint,
-        warning: k.warning,
-        updatedAt: k.updatedAt,
-      }));
+      await hydrateWebSecureCacheOnce();
+      pruneExpiredWebTombstones();
+      return [...webState.keys.values()]
+        .filter((k) => !k.deleted && !k.purged)
+        .map((k) => ({
+          id: k.id,
+          name: k.name,
+          keyType: k.keyType,
+          publicKey: k.publicKey,
+          hasPassphrase: Boolean(k.passphrase),
+          fingerprint: k.fingerprint,
+          warning: k.warning,
+          updatedAt: k.updatedAt,
+        }));
     },
     async generateEd25519Key(name, passphrase) {
+      await hydrateWebSecureCacheOnce();
       const kp = await generateEd25519KeyPair(name);
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
@@ -654,8 +772,12 @@ function createWebTransport(): EasySshTransport {
         passphrase: passphrase || null,
         updatedAt: now,
         deleted: false,
+        deletedAt: null,
+        purged: false,
         fingerprint: kp.fingerprint,
       });
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
       return {
         id,
         name,
@@ -667,6 +789,7 @@ function createWebTransport(): EasySshTransport {
       };
     },
     async importKey(name, privatePem, publicKey, passphrase) {
+      await hydrateWebSecureCacheOnce();
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
       const fp = publicKey.trim()
@@ -683,9 +806,13 @@ function createWebTransport(): EasySshTransport {
         passphrase: passphrase || null,
         updatedAt: now,
         deleted: false,
+        deletedAt: null,
+        purged: false,
         fingerprint: fp,
         warning,
       });
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
       return {
         id,
         name,
@@ -698,7 +825,50 @@ function createWebTransport(): EasySshTransport {
       };
     },
     async deleteKey(id) {
-      webState.keys.delete(id);
+      await hydrateWebSecureCacheOnce();
+      const k = webState.keys.get(id);
+      if (k) {
+        const now = new Date().toISOString();
+        k.deleted = true;
+        k.deletedAt = now;
+        k.updatedAt = now;
+        k.purged = false;
+      }
+      pruneExpiredWebTombstones();
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
+    },
+    async restoreKey(id) {
+      await hydrateWebSecureCacheOnce();
+      const k = webState.keys.get(id);
+      if (k && !k.purged) {
+        k.deleted = false;
+        k.deletedAt = null;
+        k.updatedAt = new Date().toISOString();
+      }
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
+    },
+    async purgeKey(id) {
+      await hydrateWebSecureCacheOnce();
+      const k = webState.keys.get(id);
+      const now = new Date().toISOString();
+      if (k) {
+        k.deleted = true;
+        k.purged = true;
+        k.deletedAt = now;
+        k.updatedAt = now;
+        k.privatePem = '';
+        k.publicKey = '';
+        k.passphrase = null;
+      }
+      pruneExpiredWebTombstones();
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
+    },
+    async listRecycleBin() {
+      await hydrateWebSecureCacheOnce();
+      return listWebRecycleBin();
     },
     async deployPublicKey(keyId, profileId, passwordOverride) {
       const key = webState.keys.get(keyId);
@@ -1004,8 +1174,10 @@ function createWebTransport(): EasySshTransport {
       const env = JSON.parse(envelopeJson) as BackupFileEnvelope;
       const pt = await importEncryptedBackup(env, password);
       const payload = JSON.parse(pt) as VaultPayload;
-      mergeWebVaultPayload(payload);
-      return (payload.profiles?.length ?? 0) + (payload.keys?.length ?? 0);
+      const count = mergeWebVaultPayload(payload);
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
+      return count;
     },
     async vaultPrepareCloudPush(email, password, expectedVersion, recoveryMode) {
       return buildCloudVaultPush(
@@ -1019,9 +1191,72 @@ function createWebTransport(): EasySshTransport {
     async vaultApplyCloudPull(vaultDto, email, password) {
       const pt = await decryptCloudVaultPull(vaultDto, email, password);
       const payload = JSON.parse(pt) as VaultPayload;
-      mergeWebVaultPayload(payload);
-      return (payload.profiles?.length ?? 0) + (payload.keys?.length ?? 0);
+      const count = mergeWebVaultPayload(payload);
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
+      return count;
     },
+    async syncGetStatus() {
+      await hydrateWebSecureCacheOnce();
+      const pt = JSON.stringify(exportWebVaultPayload());
+      const localSummary = await summarizeVaultJson(pt, webState.syncMeta.localSavedAtUtc);
+      const secret = await webSecureCache.loadSyncSecret();
+      return {
+        hasSyncSecret: Boolean(secret),
+        meta: { ...webState.syncMeta },
+        localSummary,
+      };
+    },
+    async syncGetSecret() {
+      return webSecureCache.loadSyncSecret();
+    },
+    async syncSetSecret(secret) {
+      if (!secret) {
+        await clearWebInMemoryAndCache();
+        return;
+      }
+      const { tzName } = currentTzInfo();
+      webState.syncMeta.localSavedTzName = tzName;
+      await webSecureCache.saveSyncSecret(secret);
+      await flushWebSecureCache().catch(() => {});
+    },
+    async syncDecryptCloudPreview(vaultDto, email, password) {
+      const pt = await decryptCloudVaultPull(vaultDto, email, password);
+      const summary = await summarizeVaultJson(pt, vaultDto.updatedAt ?? null);
+      return { payloadJson: pt, summary };
+    },
+    async syncApplyCloudPayload(payloadJson, cloudVersion) {
+      const payload = JSON.parse(payloadJson) as VaultPayload;
+      const count = replaceWebVaultPayload(payload);
+      const summary = await summarizeVaultJson(payloadJson, payload.savedAtUtc ?? null);
+      webState.syncMeta.lastSyncedHash = summary.hash;
+      webState.syncMeta.lastSyncedCloudVersion = cloudVersion;
+      webState.syncMeta.lastSyncedAtUtc = new Date().toISOString();
+      webState.syncMeta.localSavedAtUtc = summary.savedAtUtc ?? webState.syncMeta.lastSyncedAtUtc;
+      if (summary.savedTzOffsetMinutes != null) {
+        webState.syncMeta.localSavedTzOffsetMinutes = summary.savedTzOffsetMinutes;
+      }
+      if (summary.savedTzName) {
+        webState.syncMeta.localSavedTzName = summary.savedTzName;
+      }
+      webState.syncMeta.localDirty = false;
+      await flushWebSecureCache().catch(() => {});
+      return count;
+    },
+    async syncMarkPushed(hash, cloudVersion) {
+      webState.syncMeta.lastSyncedHash = hash;
+      webState.syncMeta.lastSyncedCloudVersion = cloudVersion;
+      webState.syncMeta.lastSyncedAtUtc = new Date().toISOString();
+      webState.syncMeta.localDirty = false;
+      await flushWebSecureCache().catch(() => {});
+    },
+    async syncFlushLocal() {
+      await flushWebSecureCache().catch(() => {});
+    },
+    async onExitRequested() {
+      return () => {};
+    },
+    async confirmAppExit() {},
   };
 }
 

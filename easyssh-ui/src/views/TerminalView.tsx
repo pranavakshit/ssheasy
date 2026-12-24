@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Columns2,
   Download,
+  PlugZap,
   Plus,
   Radio,
   Search,
@@ -179,6 +180,17 @@ export function TerminalView({
           >
             <Download size={14} />
           </button>
+          {activeTab && (
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              title="Disconnect this SSH session and sync with cloud"
+              onClick={() => onCloseTab(activeTab.sessionId)}
+            >
+              <PlugZap size={13} />
+              Disconnect
+            </button>
+          )}
         </div>
       </div>
 

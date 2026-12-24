@@ -145,8 +145,18 @@ fun TerminalScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                     }) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "Copy visible screen")
                     }
-                    IconButton(onClick = onDisconnect) {
-                        Icon(Icons.Default.Close, contentDescription = "Disconnect")
+                    Button(
+                        onClick = onDisconnect,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = extra.danger,
+                            contentColor = Color.White,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(end = 6.dp),
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Disconnect", style = MaterialTheme.typography.labelMedium)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),

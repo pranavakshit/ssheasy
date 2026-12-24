@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::crypto::verify_jwt;
+use crate::db::Db;
 use axum::extract::ws::{Message, WebSocket};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD}, Engine};
@@ -228,6 +229,7 @@ impl client::Handler for RelayTofuHandler {
 pub async fn handle_relay_socket(
     ws: WebSocket,
     cfg: AppConfig,
+    db: Db,
     counter: RelayCounter,
 ) {
     let (mut ws_tx, mut ws_rx) = ws.split();
@@ -285,13 +287,25 @@ pub async fn handle_relay_socket(
         return;
     };
 
-    // 2. Verify JWT bearer token
+    // 2. Verify JWT bearer token & active non-deleting user status
     let Ok(claims) = verify_jwt(&access_token, &cfg.jwt_secret) else {
         let _ = out_tx.send(ServerFrame::Error { message: "Unauthorized relay token".into() }).await;
         drop(out_tx);
         let _ = send_task.await;
         return;
     };
+    let Ok(Some(user)) = db.get_user_by_id(&claims.sub) else {
+        let _ = out_tx.send(ServerFrame::Error { message: "Account not found".into() }).await;
+        drop(out_tx);
+        let _ = send_task.await;
+        return;
+    };
+    if user.deletion_scheduled_at.is_some() {
+        let _ = out_tx.send(ServerFrame::Error { message: "Account deletion is scheduled — cancel deletion to use SSH relay.".into() }).await;
+        drop(out_tx);
+        let _ = send_task.await;
+        return;
+    }
 
     // 3. Enforce per-user relay cap (5 concurrent sessions)
     let Some(_guard) = counter.try_acquire(&claims.sub, 5) else {

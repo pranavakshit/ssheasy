@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import `in`.pranavakshit.easyssh.data.AndroidSyncMeta
 import `in`.pranavakshit.easyssh.data.AppPreferences
 import `in`.pranavakshit.easyssh.data.AuthMethod
 import `in`.pranavakshit.easyssh.data.AuthSessionStore
@@ -17,7 +18,9 @@ import `in`.pranavakshit.easyssh.data.KnownHostsStore
 import `in`.pranavakshit.easyssh.data.PreferencesManager
 import `in`.pranavakshit.easyssh.data.ProfileManager
 import `in`.pranavakshit.easyssh.data.StoredKeyRecord
+import `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto
 import `in`.pranavakshit.easyssh.security.CryptoManager
+import `in`.pranavakshit.easyssh.security.VaultSummary
 import `in`.pranavakshit.easyssh.services.HandshakeStep
 import `in`.pranavakshit.easyssh.services.KeepAliveService
 import `in`.pranavakshit.easyssh.services.SessionHub
@@ -26,8 +29,10 @@ import `in`.pranavakshit.easyssh.terminal.AnsiParser
 import `in`.pranavakshit.easyssh.terminal.TerminalBuffer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -39,6 +44,22 @@ import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
+enum class AndroidSyncStage {
+    IDLE,
+    SYNCING,
+    SYNCED,
+    CONFLICT,
+    NEEDS_UNLOCK,
+    ERROR,
+}
+
+data class AndroidSyncConflict(
+    val cloudVersion: Long,
+    val localSummary: VaultSummary,
+    val cloudSummary: VaultSummary,
+    val cloudPayloadJson: String,
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val profileManager = ProfileManager(application)
     private val keyManager = KeyManager(application)
@@ -46,9 +67,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val authStore = AuthSessionStore(application)
     private val authGson = Gson()
     private val refreshMutex = Mutex()
+    private val syncMutex = Mutex()
     val knownHosts = KnownHostsStore(application)
     val profiles = profileManager.profilesFlow
+    val recycleProfiles = profileManager.recycleFlow
     val keys = keyManager.keysFlow
+    val recycleKeys = keyManager.recycleFlow
     val preferences = prefsManager.flow
 
     // ---- Persistent Account / Auth / Vault State (RAM access token + Keystore refresh/2FA trust) ----
@@ -70,6 +94,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _totpEnabled = MutableStateFlow(false)
     val totpEnabled = _totpEnabled.asStateFlow()
 
+    private val _deletionRequestedAt = MutableStateFlow<String?>(null)
+    val deletionRequestedAt = _deletionRequestedAt.asStateFlow()
+
+    private val _deletionScheduledAt = MutableStateFlow<String?>(null)
+    val deletionScheduledAt = _deletionScheduledAt.asStateFlow()
+
     private val _vaultVersion = MutableStateFlow(0L)
     val vaultVersion = _vaultVersion.asStateFlow()
 
@@ -78,6 +108,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _vaultPass = MutableStateFlow("")
     val vaultPass = _vaultPass.asStateFlow()
+
+    private val _syncStage = MutableStateFlow(AndroidSyncStage.IDLE)
+    val syncStage = _syncStage.asStateFlow()
+
+    private val _lastSyncedAtUtc = MutableStateFlow<String?>(authStore.getSyncMeta().lastSyncedAtUtc)
+    val lastSyncedAtUtc = _lastSyncedAtUtc.asStateFlow()
+
+    private val _syncError = MutableStateFlow<String?>(null)
+    val syncError = _syncError.asStateFlow()
+
+    private val _syncConflict = MutableStateFlow<AndroidSyncConflict?>(null)
+    val syncConflict = _syncConflict.asStateFlow()
 
     private val _challengeId = MutableStateFlow<String?>(null)
     val challengeId = _challengeId.asStateFlow()
@@ -172,10 +214,238 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             try {
-                tryRefreshSessionSync()
+                if (tryRefreshSessionSync() && _deletionScheduledAt.value == null) {
+                    syncNowInternal("launch")
+                }
             } finally {
                 _authChecking.value = false
             }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(30L * 60_000L)
+                if (_accessToken.value != null && _deletionScheduledAt.value == null) {
+                    syncNowInternal("interval")
+                }
+            }
+        }
+    }
+
+    fun flushLocalSync() {
+        profileManager.flushCommit()
+        keyManager.flushCommit()
+    }
+
+    private fun touchLocalSyncChange(commit: Boolean = false) {
+        val nowIso = CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
+        authStore.touchLocalChange(
+            utcIso = nowIso,
+            offsetMins = CrossPlatformVaultCrypto.currentTzOffsetMinutes(),
+            tzName = CrossPlatformVaultCrypto.currentTzName(),
+            syncCommit = commit,
+        )
+    }
+
+    fun syncNow(reason: String = "manual") {
+        viewModelScope.launch {
+            syncNowInternal(reason)
+        }
+    }
+
+    suspend fun syncForExit(): AndroidSyncStage = syncNowInternal("exit")
+
+    fun unlockAndSync(password: String) {
+        if (password.isBlank()) return
+        _vaultPass.value = password
+        authStore.saveSyncSecret(password)
+        viewModelScope.launch {
+            val st = syncNowInternal("unlock")
+            if (st == AndroidSyncStage.SYNCED) {
+                _authMessage.value = "Auto-sync unlocked and synced."
+            }
+        }
+    }
+
+    fun resolveSyncConflict(keepLocal: Boolean) {
+        val conflict = _syncConflict.value ?: return
+        val email = _signedInEmail.value ?: return
+        val pass = authStore.getSyncSecret() ?: _vaultPass.value.takeIf { it.isNotEmpty() }
+        viewModelScope.launch {
+            if (!keepLocal) {
+                _syncStage.value = AndroidSyncStage.SYNCING
+                replaceVaultPayloadJson(conflict.cloudPayloadJson, conflict.cloudVersion)
+                _vaultVersion.value = conflict.cloudVersion
+                _syncConflict.value = null
+                _lastSyncedAtUtc.value = CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
+                _syncError.value = null
+                _syncStage.value = AndroidSyncStage.SYNCED
+                _authMessage.value = "Kept cloud version (v${conflict.cloudVersion})."
+                return@launch
+            }
+            if (pass.isNullOrEmpty()) {
+                _syncStage.value = AndroidSyncStage.NEEDS_UNLOCK
+                _authMessage.value = "Enter your account password in Account & Sync to push local changes."
+                return@launch
+            }
+            _syncStage.value = AndroidSyncStage.SYNCING
+            runCatching {
+                val body = withContext(Dispatchers.Default) {
+                    CrossPlatformVaultCrypto.buildCloudPushBodyJson(
+                        exportVaultPayloadJson(),
+                        email,
+                        pass,
+                        conflict.cloudVersion,
+                        _recoveryMode.value,
+                    )
+                }
+                val (code, json) = apiCall("PUT", "/v1/vault", body)
+                if (code == 409) {
+                    _syncConflict.value = null
+                    syncNowInternal("manual")
+                    return@launch
+                }
+                if (code !in 200..299) error(json.get("error")?.asString ?: "Push failed ($code)")
+                val ver = json.get("version")?.asLong ?: (conflict.cloudVersion + 1)
+                val nowUtc = CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
+                authStore.markSynced(conflict.localSummary.hash, ver, nowUtc)
+                _vaultVersion.value = ver
+                _lastSyncedAtUtc.value = nowUtc
+                _syncConflict.value = null
+                _syncError.value = null
+                _syncStage.value = AndroidSyncStage.SYNCED
+                _authMessage.value = "Kept local version and updated cloud (v$ver)."
+            }.onFailure {
+                _syncError.value = it.message
+                _syncStage.value = AndroidSyncStage.ERROR
+            }
+        }
+    }
+
+    private suspend fun syncNowInternal(reason: String): AndroidSyncStage = syncMutex.withLock {
+        val mail = _signedInEmail.value ?: return@withLock AndroidSyncStage.IDLE
+        if (_accessToken.value == null || _deletionScheduledAt.value != null) {
+            return@withLock AndroidSyncStage.IDLE
+        }
+        flushLocalSync()
+        val secret = authStore.getSyncSecret() ?: _vaultPass.value.takeIf { it.isNotEmpty() }
+        if (secret.isNullOrEmpty()) {
+            _syncStage.value = AndroidSyncStage.NEEDS_UNLOCK
+            return@withLock AndroidSyncStage.NEEDS_UNLOCK
+        }
+
+        _syncStage.value = AndroidSyncStage.SYNCING
+        _syncError.value = null
+        return@withLock runCatching {
+            val localPayload = withContext(Dispatchers.Default) { exportVaultPayloadJson() }
+            val localSummary = withContext(Dispatchers.Default) {
+                CrossPlatformVaultCrypto.summarizeVaultJson(
+                    localPayload,
+                    authStore.getSyncMeta().localSavedAtUtc,
+                )
+            }
+            val meta: AndroidSyncMeta = authStore.getSyncMeta()
+
+            val (getCode, getJson) = apiCall("GET", "/v1/vault")
+            if (getCode !in 200..299) error(getJson.get("error")?.asString ?: "Vault fetch failed ($getCode)")
+            val snapCount = getJson.getAsJsonArray("snapshots")?.size() ?: 0
+            _snapshotCount.value = snapCount
+            val cloudVault = getJson.get("vault")?.takeUnless { it.isJsonNull }?.asJsonObject
+
+            if (cloudVault == null) {
+                val hasLocal = localSummary.activeHosts > 0 || localSummary.activeKeys > 0 || localSummary.recycleBinCount > 0
+                if (!hasLocal) {
+                    val nowUtc = CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
+                    authStore.markSynced(localSummary.hash, 0L, nowUtc)
+                    _vaultVersion.value = 0L
+                    _lastSyncedAtUtc.value = nowUtc
+                    _syncConflict.value = null
+                    _syncStage.value = AndroidSyncStage.SYNCED
+                    return@runCatching AndroidSyncStage.SYNCED
+                }
+                val body = withContext(Dispatchers.Default) {
+                    CrossPlatformVaultCrypto.buildCloudPushBodyJson(localPayload, mail, secret, 0L, _recoveryMode.value)
+                }
+                val (putCode, putJson) = apiCall("PUT", "/v1/vault", body)
+                if (putCode !in 200..299) error(putJson.get("error")?.asString ?: "Vault push failed ($putCode)")
+                val ver = putJson.get("version")?.asLong ?: 1L
+                val nowUtc = CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
+                authStore.markSynced(localSummary.hash, ver, nowUtc)
+                _vaultVersion.value = ver
+                _snapshotCount.value = maxOf(snapCount, 1)
+                _lastSyncedAtUtc.value = nowUtc
+                _syncConflict.value = null
+                _syncStage.value = AndroidSyncStage.SYNCED
+                return@runCatching AndroidSyncStage.SYNCED
+            }
+
+            val cloudVer = cloudVault.get("version")?.asLong ?: 1L
+            val serverUpdatedAt = cloudVault.get("updatedAt")?.takeUnless { it.isJsonNull }?.asString
+            val cloudPt = withContext(Dispatchers.Default) {
+                CrossPlatformVaultCrypto.decryptCloudPullJson(
+                    cloudVault.get("ciphertextB64").asString,
+                    cloudVault.get("nonceB64").asString,
+                    cloudVault.get("kdfSaltB64").asString,
+                    cloudVault.get("clientWrappedDekB64").asString,
+                    mail,
+                    secret,
+                )
+            }
+            val cloudSummary = withContext(Dispatchers.Default) {
+                CrossPlatformVaultCrypto.summarizeVaultJson(cloudPt, serverUpdatedAt)
+            }
+
+            if (localSummary.hash == cloudSummary.hash) {
+                val nowUtc = CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
+                authStore.markSynced(localSummary.hash, cloudVer, nowUtc)
+                _vaultVersion.value = cloudVer
+                _lastSyncedAtUtc.value = nowUtc
+                _syncConflict.value = null
+                _syncStage.value = AndroidSyncStage.SYNCED
+                return@runCatching AndroidSyncStage.SYNCED
+            }
+
+            val lastHash = meta.lastSyncedHash
+            val lastVer = meta.lastSyncedCloudVersion
+            val localEmpty = localSummary.activeHosts == 0 && localSummary.activeKeys == 0 && localSummary.recycleBinCount == 0
+            val localClean = !meta.localDirty || (lastHash != null && localSummary.hash == lastHash)
+
+            if ((localEmpty && !meta.localDirty) || (localClean && cloudVer != lastVer)) {
+                replaceVaultPayloadJson(cloudPt, cloudVer)
+                _vaultVersion.value = cloudVer
+                _lastSyncedAtUtc.value = CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
+                _syncConflict.value = null
+                _syncStage.value = AndroidSyncStage.SYNCED
+                return@runCatching AndroidSyncStage.SYNCED
+            }
+
+            if (lastVer != null && cloudVer == lastVer) {
+                val body = withContext(Dispatchers.Default) {
+                    CrossPlatformVaultCrypto.buildCloudPushBodyJson(localPayload, mail, secret, cloudVer, _recoveryMode.value)
+                }
+                val (putCode, putJson) = apiCall("PUT", "/v1/vault", body)
+                if (putCode != 409) {
+                    if (putCode !in 200..299) error(putJson.get("error")?.asString ?: "Vault push failed ($putCode)")
+                    val nextVer = putJson.get("version")?.asLong ?: (cloudVer + 1L)
+                    val nowUtc = CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
+                    authStore.markSynced(localSummary.hash, nextVer, nowUtc)
+                    _vaultVersion.value = nextVer
+                    _lastSyncedAtUtc.value = nowUtc
+                    _syncConflict.value = null
+                    _syncStage.value = AndroidSyncStage.SYNCED
+                    return@runCatching AndroidSyncStage.SYNCED
+                }
+            }
+
+            _vaultVersion.value = cloudVer
+            _syncConflict.value = AndroidSyncConflict(cloudVer, localSummary, cloudSummary, cloudPt)
+            _syncStage.value = AndroidSyncStage.CONFLICT
+            AndroidSyncStage.CONFLICT
+        }.getOrElse { err ->
+            val msg = err.message ?: "Sync failed ($reason)"
+            val unlock = Regex("decrypt|tag|key|password", RegexOption.IGNORE_CASE).containsMatchIn(msg)
+            _syncError.value = msg
+            _syncStage.value = if (unlock) AndroidSyncStage.NEEDS_UNLOCK else AndroidSyncStage.ERROR
+            _syncStage.value
         }
     }
 
@@ -255,15 +525,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val userEmail = u?.get("email")?.asString.orEmpty()
         val mode = u?.get("recoveryMode")?.asString ?: "easy_recovery"
         val totp = u?.get("totpEnabled")?.asBoolean ?: false
+        val delReq = u?.get("deletionRequestedAt")?.takeUnless { it.isJsonNull }?.asString
+        val delSched = u?.get("deletionScheduledAt")?.takeUnless { it.isJsonNull }?.asString
         if (!at.isNullOrBlank() && userEmail.isNotBlank()) {
-            authStore.saveSession(rt, td, userEmail, mode, totp)
+            authStore.saveSession(rt, td, userEmail, mode, totp, delReq, delSched)
             _accessToken.value = at
             _signedInEmail.value = userEmail
             _recoveryMode.value = mode
             _totpEnabled.value = totp
+            _deletionRequestedAt.value = delReq
+            _deletionScheduledAt.value = delSched
             _offlineMode.value = false
             if (!setVaultPasswordFrom.isNullOrEmpty()) {
                 _vaultPass.value = setVaultPasswordFrom
+                authStore.saveSyncSecret(setVaultPasswordFrom)
             }
         }
     }
@@ -275,7 +550,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val (code, json) = rawApiCall("POST", "/v1/auth/refresh", body, null)
             if (code in 200..299) {
                 applyAuthPayload(json)
-                refreshVaultMetaInternal()
+                if (_deletionScheduledAt.value == null) {
+                    refreshVaultMetaInternal()
+                }
                 true
             } else {
                 if (code == 401) {
@@ -317,7 +594,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         pendingLoginPassword = ""
                         applyAuthPayload(json, setVaultPasswordFrom = password)
-                        refreshVaultMetaInternal()
+                        if (_deletionScheduledAt.value == null) {
+                            syncNowInternal("launch")
+                        }
                         _authMessage.value = "Signed in to EasySSH Sync."
                     }
                 } else {
@@ -344,7 +623,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val (code, json) = rawApiCall("POST", "/v1/auth/register", authGson.toJson(payload), null)
                 if (code in 200..299) {
                     applyAuthPayload(json, setVaultPasswordFrom = password)
-                    refreshVaultMetaInternal()
+                    syncNowInternal("launch")
                     _authMessage.value = "Account created."
                 } else {
                     _authMessage.value = json.get("error")?.asString ?: "Registration failed ($code)"
@@ -376,7 +655,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pendingLoginPassword = ""
                     _challengeId.value = null
                     applyAuthPayload(json, setVaultPasswordFrom = pw)
-                    refreshVaultMetaInternal()
+                    if (_deletionScheduledAt.value == null) {
+                        syncNowInternal("launch")
+                    }
                     _authMessage.value = if (trustDevice30Days) {
                         "2FA verified — this device is trusted for 30 days."
                     } else {
@@ -447,9 +728,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             authStore.clearSession(clearTrusted2fa = false)
             _accessToken.value = null
             _signedInEmail.value = null
+            _deletionRequestedAt.value = null
+            _deletionScheduledAt.value = null
             _vaultPass.value = ""
             _vaultVersion.value = 0L
             _snapshotCount.value = 0
+            _syncStage.value = AndroidSyncStage.IDLE
+            _syncConflict.value = null
+            _syncError.value = null
             _challengeId.value = null
             _totpSecret.value = null
             _totpOtpauthUrl.value = null
@@ -593,17 +879,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteAccountPermanently() {
         viewModelScope.launch {
-            val (code, _) = apiCall("DELETE", "/v1/account")
+            val (code, json) = apiCall("DELETE", "/v1/account")
             if (code in 200..299) {
-                authStore.clearSession(clearTrusted2fa = true)
-                _accessToken.value = null
-                _signedInEmail.value = null
+                val reqAt = json.get("deletionRequestedAt")?.takeUnless { it.isJsonNull }?.asString
+                    ?: CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
+                val schedAt = json.get("deletionScheduledAt")?.takeUnless { it.isJsonNull }?.asString
+                    ?: CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis() + 30L * 86_400_000L)
+                authStore.saveSyncSecret(null)
+                authStore.clearTrusted2faOnly()
+                _signedInEmail.value?.let {
+                    authStore.updateUserMeta(it, _recoveryMode.value, _totpEnabled.value, reqAt, schedAt)
+                }
+                _deletionRequestedAt.value = reqAt
+                _deletionScheduledAt.value = schedAt
                 _vaultPass.value = ""
-                _vaultVersion.value = 0L
-                _snapshotCount.value = 0
-                _offlineMode.value = false
-                _authMessage.value = "Account permanently deleted."
+                _syncStage.value = AndroidSyncStage.IDLE
+                _syncConflict.value = null
+                _authMessage.value = "Account scheduled for deletion in 30 days."
             }
+        }
+    }
+
+    fun cancelAccountDeletion() {
+        if (_authBusy.value) return
+        _authBusy.value = true
+        viewModelScope.launch {
+            runCatching {
+                val (code, json) = apiCall("POST", "/v1/account/cancel-deletion")
+                if (code in 200..299) {
+                    applyAuthPayload(json)
+                    _authMessage.value = "Account deletion cancelled — account restored!"
+                    syncNowInternal("launch")
+                } else {
+                    _authMessage.value = json.get("error")?.asString ?: "Could not cancel deletion ($code)"
+                }
+            }.onFailure {
+                _authMessage.value = "Failed: ${it.message}"
+            }
+            _authBusy.value = false
         }
     }
 
@@ -647,6 +960,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 macAddress = macAddress,
             )
         )
+        touchLocalSyncChange()
     }
 
     fun updateProfile(profile: ConnectionProfile, newPassword: String? = null, newPassphrase: String? = null) {
@@ -656,20 +970,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             passphrase = null
         )
         profileManager.updateProfile(updated)
+        touchLocalSyncChange()
     }
 
     fun deleteProfile(id: String) {
         profileManager.deleteProfile(id)
+        touchLocalSyncChange()
+    }
+
+    fun restoreProfile(id: String) {
+        profileManager.restoreProfile(id)
+        touchLocalSyncChange()
+    }
+
+    fun purgeProfile(id: String) {
+        profileManager.purgeProfile(id)
+        touchLocalSyncChange()
     }
 
     fun generateEd25519Key(name: String) {
         viewModelScope.launch(Dispatchers.Default) {
             keyManager.generateEd25519(name)
+            touchLocalSyncChange()
         }
     }
 
     fun deleteKey(id: String) {
         keyManager.deleteKey(id)
+        touchLocalSyncChange()
+    }
+
+    fun restoreKey(id: String) {
+        keyManager.restoreKey(id)
+        touchLocalSyncChange()
+    }
+
+    fun purgeKey(id: String) {
+        keyManager.purgeKey(id)
+        touchLocalSyncChange()
     }
 
     private fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
@@ -716,6 +1054,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connect(profile: ConnectionProfile, context: Context, onConnected: () -> Unit = {}) {
         if (_isConnecting.value) return
+        if (_isConnected.value) {
+            disconnect(syncAfter = false)
+        }
         manualDisconnect = false
         reconnectJob?.cancel()
         _exitReason.value = null
@@ -983,7 +1324,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun disconnect() {
+    fun disconnect(syncAfter: Boolean = true) {
         manualDisconnect = true
         reconnectJob?.cancel()
         reconnectJob = null
@@ -1003,10 +1344,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         terminalBuffer.clearAll()
         _terminalVersion.value += 1
         terminalOutputStream = null
+        if (syncAfter && _accessToken.value != null && _deletionScheduledAt.value == null) {
+            viewModelScope.launch { syncNowInternal("disconnect") }
+        }
     }
 
     fun factoryResetLocalData(context: Context) {
-        disconnect()
+        disconnect(syncAfter = false)
         profileManager.clearAll()
         keyManager.clearAll()
         prefsManager.clearAll()
@@ -1020,11 +1364,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun exportVaultPayloadJson(): String {
         val gson = com.google.gson.Gson()
         val secrets = mutableMapOf<String, Map<String, String?>>()
-        val profilesOut = profiles.value.map { p ->
-            val pwd = if (p.encryptedPassword.isNotEmpty()) runCatching { CryptoManager.decrypt(p.encryptedPassword) }.getOrNull() else null
-            val pass = if (p.encryptedPassphrase.isNotEmpty()) runCatching { CryptoManager.decrypt(p.encryptedPassphrase) }.getOrNull() else null
-            if (!pwd.isNullOrEmpty() || !pass.isNullOrEmpty()) {
-                secrets[p.id] = mapOf("password" to pwd, "passphrase" to pass)
+        val allProfiles = profileManager.allProfilesSnapshot()
+        val allKeys = keyManager.allKeysSnapshot()
+        val profilesOut = allProfiles.map { p ->
+            if (!p.purged) {
+                val pwd = if (p.encryptedPassword.isNotEmpty()) runCatching { CryptoManager.decrypt(p.encryptedPassword) }.getOrNull() else null
+                val pass = if (p.encryptedPassphrase.isNotEmpty()) runCatching { CryptoManager.decrypt(p.encryptedPassphrase) }.getOrNull() else null
+                if (!pwd.isNullOrEmpty() || !pass.isNullOrEmpty()) {
+                    secrets[p.id] = mapOf("password" to pwd, "passphrase" to pass)
+                }
             }
             mapOf(
                 "id" to p.id,
@@ -1042,14 +1390,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "privateKeyPath" to p.keyFilePath,
                 "macAddress" to p.macAddress,
                 "keepXrdpRunning" to p.keepXrdpRunning,
-                "lastConnected" to if (p.lastConnected > 0L) java.time.Instant.ofEpochMilli(p.lastConnected).toString() else null,
-                "updatedAt" to java.time.Instant.ofEpochMilli(p.updatedAt).toString(),
+                "lastConnected" to if (p.lastConnected > 0L) CrossPlatformVaultCrypto.formatUtcIso(p.lastConnected) else null,
+                "updatedAt" to CrossPlatformVaultCrypto.formatUtcIso(p.updatedAt),
                 "deleted" to p.deleted,
+                "deletedAt" to if (p.deletedAt > 0L) CrossPlatformVaultCrypto.formatUtcIso(p.deletedAt) else null,
+                "purged" to p.purged,
             )
         }
-        val keysOut = keys.value.map { k ->
-            val pem = if (k.encryptedPrivatePem.isNotEmpty()) runCatching { CryptoManager.decrypt(k.encryptedPrivatePem) }.getOrDefault("") else ""
-            val pass = if (k.encryptedPassphrase.isNotEmpty()) runCatching { CryptoManager.decrypt(k.encryptedPassphrase) }.getOrNull() else null
+        val keysOut = allKeys.map { k ->
+            val pem = if (!k.purged && k.encryptedPrivatePem.isNotEmpty()) {
+                runCatching { CryptoManager.decrypt(k.encryptedPrivatePem) }.getOrDefault("")
+            } else ""
+            val pass = if (!k.purged && k.encryptedPassphrase.isNotEmpty()) {
+                runCatching { CryptoManager.decrypt(k.encryptedPassphrase) }.getOrNull()
+            } else null
             mapOf(
                 "id" to k.id,
                 "name" to k.name,
@@ -1059,14 +1413,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "passphrase" to pass,
                 "fingerprint" to k.fingerprint,
                 "warning" to k.warning,
-                "updatedAt" to java.time.Instant.ofEpochMilli(k.updatedAt).toString(),
-                "deleted" to false,
+                "updatedAt" to CrossPlatformVaultCrypto.formatUtcIso(k.updatedAt),
+                "deleted" to k.deleted,
+                "deletedAt" to if (k.deletedAt > 0L) CrossPlatformVaultCrypto.formatUtcIso(k.deletedAt) else null,
+                "purged" to k.purged,
             )
         }
+        val meta = authStore.getSyncMeta()
         return gson.toJson(
             mapOf(
                 "schemaVersion" to 1,
-                "exportedAt" to java.time.Instant.now().toString(),
+                "exportedAt" to CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis()),
+                "savedAtUtc" to (meta.localSavedAtUtc ?: CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())),
+                "savedTzOffsetMinutes" to (meta.localSavedTzOffsetMinutes ?: CrossPlatformVaultCrypto.currentTzOffsetMinutes()),
+                "savedTzName" to (meta.localSavedTzName ?: CrossPlatformVaultCrypto.currentTzName()),
                 "profiles" to profilesOut,
                 "secrets" to secrets,
                 "keys" to keysOut,
@@ -1074,23 +1434,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun mergeVaultPayloadJson(rawJson: String): Int {
-        val gson = com.google.gson.Gson()
-        val root = gson.fromJson(rawJson, com.google.gson.JsonObject::class.java)
-            ?: throw IllegalArgumentException("Invalid vault JSON")
+    private fun parseProfileListFromRoot(root: JsonObject): Pair<List<ConnectionProfile>, Int> {
         val secretsObj = root.getAsJsonObject("secrets")
-        val existingIds = profiles.value.map { it.id }.toSet()
-        var merged = 0
-
+        val out = ArrayList<ConnectionProfile>()
+        var activeCount = 0
         root.getAsJsonArray("profiles")?.forEach { elem ->
             val o = elem.asJsonObject
             val id = o.get("id")?.asString ?: return@forEach
-            val deleted = o.get("deleted")?.asBoolean == true
-            if (deleted) {
-                profileManager.deleteProfile(id)
-                return@forEach
-            }
-            val sec = secretsObj?.getAsJsonObject(id)
+            val purged = o.get("purged")?.takeUnless { it.isJsonNull }?.asBoolean == true
+            val deleted = (o.get("deleted")?.takeUnless { it.isJsonNull }?.asBoolean == true) || purged
+            val sec = if (purged) null else secretsObj?.getAsJsonObject(id)
             val pwd = sec?.get("password")?.takeUnless { it.isJsonNull }?.asString
             val pass = sec?.get("passphrase")?.takeUnless { it.isJsonNull }?.asString
             val auth = if (o.get("authMethod")?.asString == "password") AuthMethod.PASSWORD else AuthMethod.PRIVATE_KEY
@@ -1099,41 +1452,115 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "staging" -> EnvTag.STAGING
                 else -> EnvTag.DEV
             }
+            val delAtMs = CrossPlatformVaultCrypto.parseUtcIsoMillis(o.get("deletedAt")?.takeUnless { it.isJsonNull }?.asString) ?: 0L
+            val updMs = CrossPlatformVaultCrypto.parseUtcIsoMillis(o.get("updatedAt")?.takeUnless { it.isJsonNull }?.asString) ?: System.currentTimeMillis()
+            val lastMs = CrossPlatformVaultCrypto.parseUtcIsoMillis(o.get("lastConnected")?.takeUnless { it.isJsonNull }?.asString) ?: 0L
             val profile = ConnectionProfile(
                 id = id,
-                name = o.get("name")?.asString ?: "Host",
-                host = o.get("host")?.asString ?: return@forEach,
-                port = o.get("port")?.asInt ?: 22,
-                username = o.get("username")?.asString ?: "root",
+                name = o.get("name")?.takeUnless { it.isJsonNull }?.asString ?: "Host",
+                host = o.get("host")?.takeUnless { it.isJsonNull }?.asString ?: if (purged) "" else return@forEach,
+                port = o.get("port")?.takeUnless { it.isJsonNull }?.asInt ?: 22,
+                username = o.get("username")?.takeUnless { it.isJsonNull }?.asString ?: "root",
                 authMethod = auth,
                 keyId = o.get("keyId")?.takeUnless { it.isJsonNull }?.asString,
                 keyFilePath = o.get("privateKeyPath")?.takeUnless { it.isJsonNull }?.asString ?: "",
-                encryptedPassword = if (!pwd.isNullOrEmpty()) CryptoManager.encrypt(pwd) else "",
-                encryptedPassphrase = if (!pass.isNullOrEmpty()) CryptoManager.encrypt(pass) else "",
+                encryptedPassword = if (!purged && !pwd.isNullOrEmpty()) CryptoManager.encrypt(pwd) else "",
+                encryptedPassphrase = if (!purged && !pass.isNullOrEmpty()) CryptoManager.encrypt(pass) else "",
                 group = o.get("group")?.takeUnless { it.isJsonNull }?.asString ?: "",
                 envTag = env,
                 notes = o.get("notes")?.takeUnless { it.isJsonNull }?.asString ?: "",
                 jumpHostId = o.get("jumpHostId")?.takeUnless { it.isJsonNull }?.asString,
-                useSudoForOps = o.get("useSudoForOps")?.asBoolean ?: false,
+                useSudoForOps = o.get("useSudoForOps")?.takeUnless { it.isJsonNull }?.asBoolean ?: false,
                 macAddress = o.get("macAddress")?.takeUnless { it.isJsonNull }?.asString,
-                keepXrdpRunning = o.get("keepXrdpRunning")?.asBoolean ?: false,
+                keepXrdpRunning = o.get("keepXrdpRunning")?.takeUnless { it.isJsonNull }?.asBoolean ?: false,
+                lastConnected = lastMs,
+                updatedAt = updMs,
+                deleted = deleted,
+                deletedAt = delAtMs,
+                purged = purged,
             )
-            if (id in existingIds) profileManager.updateProfile(profile) else profileManager.addProfile(profile)
-            merged++
+            if (!deleted && !purged) activeCount++
+            out.add(profile)
         }
+        return out to activeCount
+    }
 
-        val existingKeyIds = keys.value.map { it.id }.toSet()
+    private fun parseKeysListFromRoot(root: JsonObject): Pair<List<StoredKeyRecord>, Int> {
+        val out = ArrayList<StoredKeyRecord>()
+        var activeCount = 0
         root.getAsJsonArray("keys")?.forEach { elem ->
             val o = elem.asJsonObject
             val id = o.get("id")?.asString ?: return@forEach
-            val pem = o.get("privatePem")?.takeUnless { it.isJsonNull }?.asString.orEmpty()
-            if (pem.isEmpty() || id in existingKeyIds) return@forEach
-            val name = o.get("name")?.asString ?: "Imported Key"
-            val pub = o.get("publicKey")?.takeUnless { it.isJsonNull }?.asString.orEmpty()
-            val pass = o.get("passphrase")?.takeUnless { it.isJsonNull }?.asString
-            keyManager.importKey(name, pem, pub, pass)
+            val purged = o.get("purged")?.takeUnless { it.isJsonNull }?.asBoolean == true
+            val deleted = (o.get("deleted")?.takeUnless { it.isJsonNull }?.asBoolean == true) || purged
+            val pem = if (purged) "" else o.get("privatePem")?.takeUnless { it.isJsonNull }?.asString.orEmpty()
+            if (!purged && pem.isEmpty()) return@forEach
+            val name = o.get("name")?.takeUnless { it.isJsonNull }?.asString ?: "Imported Key"
+            val keyType = o.get("keyType")?.takeUnless { it.isJsonNull }?.asString ?: "ssh-ed25519"
+            val pub = if (purged) "" else o.get("publicKey")?.takeUnless { it.isJsonNull }?.asString.orEmpty()
+            val pass = if (purged) null else o.get("passphrase")?.takeUnless { it.isJsonNull }?.asString
+            val fp = o.get("fingerprint")?.takeUnless { it.isJsonNull }?.asString.orEmpty()
+            val warn = o.get("warning")?.takeUnless { it.isJsonNull }?.asString
+            val delAtMs = CrossPlatformVaultCrypto.parseUtcIsoMillis(o.get("deletedAt")?.takeUnless { it.isJsonNull }?.asString) ?: 0L
+            val updMs = CrossPlatformVaultCrypto.parseUtcIsoMillis(o.get("updatedAt")?.takeUnless { it.isJsonNull }?.asString) ?: System.currentTimeMillis()
+            val rec = StoredKeyRecord(
+                id = id,
+                name = name,
+                keyType = keyType,
+                publicKey = pub,
+                encryptedPrivatePem = if (purged) "" else CryptoManager.encrypt(pem),
+                encryptedPassphrase = if (!purged && !pass.isNullOrEmpty()) CryptoManager.encrypt(pass) else "",
+                fingerprint = fp,
+                warning = warn,
+                updatedAt = updMs,
+                deleted = deleted,
+                deletedAt = delAtMs,
+                purged = purged,
+            )
+            if (!deleted && !purged) activeCount++
+            out.add(rec)
+        }
+        return out to activeCount
+    }
+
+    fun replaceVaultPayloadJson(rawJson: String, cloudVersion: Long): Int {
+        val root = authGson.fromJson(rawJson, JsonObject::class.java)
+            ?: throw IllegalArgumentException("Invalid vault JSON")
+        val (pList, pActive) = parseProfileListFromRoot(root)
+        val (kList, kActive) = parseKeysListFromRoot(root)
+        profileManager.replaceAllFromSync(pList)
+        keyManager.replaceAllFromSync(kList)
+        val summary = CrossPlatformVaultCrypto.summarizeVaultJson(rawJson, null)
+        authStore.markSynced(
+            hash = summary.hash,
+            cloudVersion = cloudVersion,
+            syncedAtUtc = CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis()),
+            localSavedAtUtc = summary.savedAtUtc,
+            localOffsetMins = summary.savedTzOffsetMinutes,
+            localTzName = summary.savedTzName,
+        )
+        return pActive + kActive
+    }
+
+    fun mergeVaultPayloadJson(rawJson: String): Int {
+        val root = authGson.fromJson(rawJson, JsonObject::class.java)
+            ?: throw IllegalArgumentException("Invalid vault JSON")
+        val (pList, _) = parseProfileListFromRoot(root)
+        val (kList, _) = parseKeysListFromRoot(root)
+        val existingIds = profileManager.allProfilesSnapshot().map { it.id }.toSet()
+        var merged = 0
+        for (p in pList) {
+            if (p.purged) profileManager.purgeProfile(p.id)
+            else if (p.deleted) profileManager.deleteProfile(p.id)
+            else if (p.id in existingIds) profileManager.updateProfile(p)
+            else profileManager.addProfile(p)
             merged++
         }
+        for (k in kList) {
+            keyManager.importOrReplaceFromSync(k)
+            merged++
+        }
+        touchLocalSyncChange(commit = true)
         return merged
     }
 }

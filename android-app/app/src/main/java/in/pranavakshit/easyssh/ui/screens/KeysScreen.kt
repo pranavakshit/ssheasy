@@ -25,9 +25,12 @@ import `in`.pranavakshit.easyssh.ui.theme.MonoFontFamily
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun KeysScreen(viewModel: MainViewModel) {
+fun KeysScreen(viewModel: MainViewModel, onOpenRecycleBin: () -> Unit = {}) {
     val keys by viewModel.keys.collectAsState()
     val profiles by viewModel.profiles.collectAsState()
+    val recycleProfiles by viewModel.recycleProfiles.collectAsState()
+    val recycleKeys by viewModel.recycleKeys.collectAsState()
+    val recycleCount = recycleProfiles.size + recycleKeys.size
     val context = LocalContext.current
     val extra = LocalEasySSHColors.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -46,7 +49,24 @@ fun KeysScreen(viewModel: MainViewModel) {
     }
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("SSH Keys", fontWeight = FontWeight.Bold) }) },
+        topBar = {
+            TopAppBar(
+                title = { Text("SSH Keys", fontWeight = FontWeight.Bold) },
+                actions = {
+                    IconButton(onClick = onOpenRecycleBin) {
+                        BadgedBox(
+                            badge = {
+                                if (recycleCount > 0) {
+                                    Badge { Text("$recycleCount") }
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Default.RestoreFromTrash, contentDescription = "Recycle Bin")
+                        }
+                    }
+                },
+            )
+        },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
             ExtendedFloatingActionButton(
@@ -84,7 +104,10 @@ fun KeysScreen(viewModel: MainViewModel) {
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(key.name, style = MaterialTheme.typography.titleMedium)
-                                IconButton(onClick = { viewModel.deleteKey(key.id) }) {
+                                IconButton(onClick = {
+                                    viewModel.deleteKey(key.id)
+                                    toastMsg = "Moved \"${key.name}\" to Recycle Bin (30d)"
+                                }) {
                                     Icon(Icons.Default.Delete, contentDescription = "Delete key")
                                 }
                             }

@@ -130,10 +130,11 @@ pub fn delete_account_html() -> String {
         r#"<h1>Delete Your EasySSH Account &amp; Data</h1>
 <p>You can permanently delete your EasySSH cloud account, encrypted vault, all 10 snapshots, active device sessions, and optional 2FA secrets at any time.</p>
 <ul>
-<li><strong>In-app (recommended):</strong> Sign in at <a href="/">EasySSH Web</a>, Windows Desktop, or Android, open <strong>Account &amp; Sync</strong>, and click <strong>Delete Account Permanently</strong>.</li>
-<li><strong>Via email:</strong> Send a deletion request from your registered email address to <code>support@pranavakshit.in</code> with subject <code>Account Deletion Request</code>. Requests are processed within 30 days (usually within 48 hours).</li>
-<li><strong>Direct API:</strong> Authenticated clients call <code>DELETE /v1/account</code> with their current password or bearer token. Deletion runs in a single atomic SQLite transaction and cannot be undone.</li>
+<li><strong>In-app (30-day grace period):</strong> Sign in at <a href="/">EasySSH Web</a>, Windows Desktop, or Android, open <strong>Account &amp; Sync</strong>, and click <strong>Delete Account Permanently</strong>. All active sessions and sync are immediately paused, and permanent deletion executes automatically <strong>30 days</strong> after the request.</li>
+<li><strong>Cancel during 30 days:</strong> If you sign back in within 30 days, EasySSH shows a live <code>dd:hh:mm:ss left</code> countdown screen where you can click <strong>Cancel Deletion &amp; Restore Account</strong> at any moment before the deadline expires.</li>
+<li><strong>Via email:</strong> Send a deletion request from your registered email address to <code>support@pranavakshit.in</code> with subject <code>Account Deletion Request</code>. Requests are processed within 30 days.</li>
+<li><strong>Direct API:</strong> Authenticated clients call <code>DELETE /v1/account</code> (or <code>POST /v1/account/cancel-deletion</code> within the 30-day window). Once the 30-day timer expires, an automated transaction permanently deletes every associated row.</li>
 </ul>
-<blockquote>Deletion removes 100% of server-side data immediately. Local SSH profiles/keys stored offline on your Windows or Android device remain under your control until you clear app data or uninstall.</blockquote>"#,
+<blockquote>Once permanently deleted after the 30-day grace period, 100% of server-side data is removed and cannot be recovered (prior disaster-recovery SQLite backups age out within 14 days). Local SSH profiles/keys stored offline on your Windows or Android device remain under your control until you clear app data or uninstall.</blockquote>"#,
     )
 }

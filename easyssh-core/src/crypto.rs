@@ -9,7 +9,7 @@ use data_encoding::BASE32_NOPAD;
 use hkdf::Hkdf;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -234,6 +234,253 @@ pub fn import_encrypted_backup(env: &BackupFileEnvelope, password: &str) -> Resu
     decrypt_aead(&dek, &env.vault, b"easyssh-backup-vault-v1")
 }
 
+fn feed_u32(h: &mut Sha256, v: u32) {
+    h.update(v.to_be_bytes());
+}
+
+fn feed_bool(h: &mut Sha256, b: bool) {
+    h.update([if b { 1 } else { 0 }]);
+}
+
+fn feed_opt_str(h: &mut Sha256, s: Option<&str>) {
+    match s {
+        Some(v) => {
+            let bytes = v.as_bytes();
+            h.update((bytes.len() as u32).to_be_bytes());
+            h.update(bytes);
+        }
+        None => h.update([0xFF, 0xFF, 0xFF, 0xFF]),
+    }
+}
+
+fn opt_non_empty(v: Option<&serde_json::Value>) -> Option<String> {
+    v.and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Computes a deterministic SHA-256 hex digest over vault contents (profiles, secrets, keys),
+/// ignoring all creation/update/lastConnected/saved timestamps so identical content across
+/// Windows, Web, and Android never triggers false conflict prompts.
+pub fn canonical_vault_hash_from_json(raw_json: &str) -> Result<String, CryptoError> {
+    let root: serde_json::Value = serde_json::from_str(raw_json)?;
+    let mut h = Sha256::new();
+    h.update(b"EASYSSH-VAULT-CANON-V1\0");
+
+    #[derive(Clone)]
+    struct CanonProfile {
+        id: String,
+        deleted: bool,
+        purged: bool,
+        name: String,
+        host: String,
+        port: u32,
+        username: String,
+        auth_method: String,
+        group: String,
+        env_tag: String,
+        notes: String,
+        jump_host_id: Option<String>,
+        use_sudo_for_ops: bool,
+        key_id: Option<String>,
+        private_key_path: String,
+        mac_address: Option<String>,
+        keep_xrdp_running: bool,
+    }
+
+    let mut purged_profile_ids = std::collections::HashSet::new();
+    let mut profiles: Vec<CanonProfile> = Vec::new();
+    if let Some(arr) = root.get("profiles").and_then(|x| x.as_array()) {
+        for p in arr {
+            let Some(id) = p.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let purged = p.get("purged").and_then(|x| x.as_bool()).unwrap_or(false);
+            let deleted = p.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false) || purged;
+            if purged {
+                purged_profile_ids.insert(id.to_string());
+                profiles.push(CanonProfile {
+                    id: id.to_string(),
+                    deleted: true,
+                    purged: true,
+                    name: String::new(),
+                    host: String::new(),
+                    port: 22,
+                    username: String::new(),
+                    auth_method: "private_key".to_string(),
+                    group: String::new(),
+                    env_tag: "dev".to_string(),
+                    notes: String::new(),
+                    jump_host_id: None,
+                    use_sudo_for_ops: false,
+                    key_id: None,
+                    private_key_path: String::new(),
+                    mac_address: None,
+                    keep_xrdp_running: false,
+                });
+            } else {
+                profiles.push(CanonProfile {
+                    id: id.to_string(),
+                    deleted,
+                    purged: false,
+                    name: p.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    host: p.get("host").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    port: p.get("port").and_then(|x| x.as_u64()).unwrap_or(22) as u32,
+                    username: p.get("username").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    auth_method: p
+                        .get("authMethod")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("private_key")
+                        .to_string(),
+                    group: p.get("group").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    env_tag: p
+                        .get("envTag")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("dev")
+                        .to_ascii_lowercase(),
+                    notes: p.get("notes").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    jump_host_id: opt_non_empty(p.get("jumpHostId")),
+                    use_sudo_for_ops: p
+                        .get("useSudoForOps")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
+                    key_id: opt_non_empty(p.get("keyId")),
+                    private_key_path: p
+                        .get("privateKeyPath")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    mac_address: opt_non_empty(p.get("macAddress")),
+                    keep_xrdp_running: p
+                        .get("keepXrdpRunning")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
+                });
+            }
+        }
+    }
+    profiles.sort_by(|a, b| a.id.cmp(&b.id));
+    feed_u32(&mut h, profiles.len() as u32);
+    for p in &profiles {
+        feed_opt_str(&mut h, Some(&p.id));
+        feed_bool(&mut h, p.deleted);
+        feed_bool(&mut h, p.purged);
+        feed_opt_str(&mut h, Some(&p.name));
+        feed_opt_str(&mut h, Some(&p.host));
+        feed_u32(&mut h, p.port);
+        feed_opt_str(&mut h, Some(&p.username));
+        feed_opt_str(&mut h, Some(&p.auth_method));
+        feed_opt_str(&mut h, Some(&p.group));
+        feed_opt_str(&mut h, Some(&p.env_tag));
+        feed_opt_str(&mut h, Some(&p.notes));
+        feed_opt_str(&mut h, p.jump_host_id.as_deref());
+        feed_bool(&mut h, p.use_sudo_for_ops);
+        feed_opt_str(&mut h, p.key_id.as_deref());
+        feed_opt_str(&mut h, Some(&p.private_key_path));
+        feed_opt_str(&mut h, p.mac_address.as_deref());
+        feed_bool(&mut h, p.keep_xrdp_running);
+    }
+
+    let mut secrets: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    match root.get("secrets") {
+        Some(serde_json::Value::Object(map)) => {
+            for (pid, val) in map {
+                if purged_profile_ids.contains(pid) {
+                    continue;
+                }
+                let pw = opt_non_empty(val.get("password"));
+                let pp = opt_non_empty(val.get("passphrase"));
+                if pw.is_some() || pp.is_some() {
+                    secrets.push((pid.clone(), pw, pp));
+                }
+            }
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            for val in arr {
+                let Some(pid) = val.get("profileId").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if purged_profile_ids.contains(pid) {
+                    continue;
+                }
+                let pw = opt_non_empty(val.get("password"));
+                let pp = opt_non_empty(val.get("passphrase"));
+                if pw.is_some() || pp.is_some() {
+                    secrets.push((pid.to_string(), pw, pp));
+                }
+            }
+        }
+        _ => {}
+    }
+    secrets.sort_by(|a, b| a.0.cmp(&b.0));
+    feed_u32(&mut h, secrets.len() as u32);
+    for (pid, pw, pp) in &secrets {
+        feed_opt_str(&mut h, Some(pid));
+        feed_opt_str(&mut h, pw.as_deref());
+        feed_opt_str(&mut h, pp.as_deref());
+    }
+
+    #[derive(Clone)]
+    struct CanonKey {
+        id: String,
+        deleted: bool,
+        purged: bool,
+        name: String,
+        key_type: String,
+        private_pem: String,
+        public_key: String,
+        passphrase: Option<String>,
+    }
+    let mut keys: Vec<CanonKey> = Vec::new();
+    if let Some(arr) = root.get("keys").and_then(|x| x.as_array()) {
+        for k in arr {
+            let Some(id) = k.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let purged = k.get("purged").and_then(|x| x.as_bool()).unwrap_or(false);
+            let deleted = k.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false) || purged;
+            if purged {
+                keys.push(CanonKey {
+                    id: id.to_string(),
+                    deleted: true,
+                    purged: true,
+                    name: String::new(),
+                    key_type: String::new(),
+                    private_pem: String::new(),
+                    public_key: String::new(),
+                    passphrase: None,
+                });
+            } else {
+                keys.push(CanonKey {
+                    id: id.to_string(),
+                    deleted,
+                    purged: false,
+                    name: k.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    key_type: k.get("keyType").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    private_pem: k.get("privatePem").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    public_key: k.get("publicKey").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    passphrase: opt_non_empty(k.get("passphrase")),
+                });
+            }
+        }
+    }
+    keys.sort_by(|a, b| a.id.cmp(&b.id));
+    feed_u32(&mut h, keys.len() as u32);
+    for k in &keys {
+        feed_opt_str(&mut h, Some(&k.id));
+        feed_bool(&mut h, k.deleted);
+        feed_bool(&mut h, k.purged);
+        feed_opt_str(&mut h, Some(&k.name));
+        feed_opt_str(&mut h, Some(&k.key_type));
+        feed_opt_str(&mut h, Some(&k.private_pem));
+        feed_opt_str(&mut h, Some(&k.public_key));
+        feed_opt_str(&mut h, k.passphrase.as_deref());
+    }
+
+    let digest = h.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +569,41 @@ mod tests {
         let udek = unwrap_dek(&rederived.kek, &saved_wrapped, saved_aad).unwrap();
         let pt = decrypt_aead(&udek, &saved_vault, saved_aad).unwrap();
         assert_eq!(std::str::from_utf8(&pt).unwrap(), saved["expectedPlaintextUtf8"].as_str().unwrap());
+    }
+
+    #[test]
+    fn canonical_vault_hash_ignores_timestamps_and_tracks_content() {
+        let a = r#"{
+            "schemaVersion": 1,
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "savedAtUtc": "2026-01-01T00:00:00Z",
+            "savedTzOffsetMinutes": 330,
+            "profiles": [
+                {"id": "p2", "name": "B", "host": "2.2.2.2", "port": 22, "username": "root", "authMethod": "password", "updatedAt": "2026-01-01T00:00:00Z", "lastConnected": "2026-01-02T00:00:00Z"},
+                {"id": "p1", "name": "A", "host": "1.1.1.1", "port": 22, "username": "ubuntu", "authMethod": "private_key", "updatedAt": "2026-01-01T00:00:00Z", "deleted": false}
+            ],
+            "secrets": {"p2": {"password": "pw", "passphrase": ""}},
+            "keys": [{"id": "k1", "name": "Main", "keyType": "ssh-ed25519", "privatePem": "PEM", "publicKey": "PUB", "updatedAt": "2026-01-01T00:00:00Z"}]
+        }"#;
+        let b = r#"{
+            "schemaVersion": 1,
+            "exportedAt": "2026-12-25T10:15:30Z",
+            "savedAtUtc": "2026-12-25T10:15:30Z",
+            "savedTzOffsetMinutes": -300,
+            "profiles": [
+                {"id": "p1", "name": "A", "host": "1.1.1.1", "port": 22, "username": "ubuntu", "authMethod": "private_key", "updatedAt": "2026-12-25T10:15:30Z", "deleted": false},
+                {"id": "p2", "name": "B", "host": "2.2.2.2", "port": 22, "username": "root", "authMethod": "password", "updatedAt": "2026-12-25T10:15:30Z", "lastConnected": null}
+            ],
+            "secrets": {"p2": {"password": "pw"}},
+            "keys": [{"id": "k1", "name": "Main", "keyType": "ssh-ed25519", "privatePem": "PEM", "publicKey": "PUB", "updatedAt": "2026-12-25T10:15:30Z"}]
+        }"#;
+        let ha = canonical_vault_hash_from_json(a).unwrap();
+        let hb = canonical_vault_hash_from_json(b).unwrap();
+        assert_eq!(ha, hb);
+        assert_eq!(ha, "f5ded4539592b505d0188f8f5dd55415cdf01564fb305231e6d317a75ed53b32");
+
+        let c = b.replace("\"host\": \"2.2.2.2\"", "\"host\": \"3.3.3.3\"");
+        let hc = canonical_vault_hash_from_json(&c).unwrap();
+        assert_ne!(ha, hc);
     }
 }

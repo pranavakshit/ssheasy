@@ -36,5 +36,7 @@ data class ConnectionProfile(
     val keepXrdpRunning: Boolean = false,
     val lastConnected: Long = 0L,
     val updatedAt: Long = System.currentTimeMillis(),
-    val deleted: Boolean = false
+    val deleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val purged: Boolean = false
 )

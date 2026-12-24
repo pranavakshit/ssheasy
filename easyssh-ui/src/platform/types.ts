@@ -23,6 +23,8 @@ export interface ConnectionProfile {
   lastConnected: string | null;
   updatedAt: string;
   deleted: boolean;
+  deletedAt?: string | null;
+  purged?: boolean;
 }
 
 export interface ProfileDraft {
@@ -40,6 +42,55 @@ export interface StoredKeyBlob {
   passphrase: string | null;
   updatedAt: string;
   deleted: boolean;
+  deletedAt?: string | null;
+  purged?: boolean;
+}
+
+export interface RecycleBinItem {
+  kind: 'profile' | 'key';
+  id: string;
+  name: string;
+  detail: string;
+  deletedAt: string;
+  daysRemaining: number;
+}
+
+export interface VaultSummaryInfo {
+  hash: string;
+  activeHosts: number;
+  activeKeys: number;
+  recycleBinCount: number;
+  savedAtUtc?: string | null;
+  savedTzOffsetMinutes?: number | null;
+  savedTzName?: string | null;
+}
+
+export interface SyncMetaState {
+  lastSyncedHash?: string | null;
+  lastSyncedCloudVersion?: number | null;
+  lastSyncedAtUtc?: string | null;
+  localSavedAtUtc?: string | null;
+  localSavedTzOffsetMinutes?: number | null;
+  localSavedTzName?: string | null;
+  localDirty: boolean;
+}
+
+export interface SyncStatusDto {
+  hasSyncSecret: boolean;
+  meta: SyncMetaState;
+  localSummary: VaultSummaryInfo;
+}
+
+export interface CloudVaultPreview {
+  payloadJson: string;
+  summary: VaultSummaryInfo;
+}
+
+export interface SyncConflictState {
+  cloudVersion: number;
+  localSummary: VaultSummaryInfo;
+  cloudSummary: VaultSummaryInfo;
+  cloudPayloadJson: string;
 }
 
 export interface StoredKeySummary {

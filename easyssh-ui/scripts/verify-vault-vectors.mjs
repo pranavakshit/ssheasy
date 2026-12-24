@@ -47,4 +47,63 @@ const dek = await decryptAead(kek, vec.wrappedDek, aad);
 const plaintext = await decryptAead(dek, vec.vault, aad);
 assert.equal(dec.decode(plaintext), vec.expectedPlaintextUtf8, 'plaintext mismatch');
 
+// Verify deterministic canonical hash algorithm matches easyssh-core::crypto::canonical_vault_hash_from_json
+async function canonicalHash(root) {
+  const chunks = [];
+  let total = 0;
+  const push = (b) => { chunks.push(b); total += b.byteLength; };
+  const u32 = (n) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n >>> 0, false); push(b); };
+  const bool = (b) => push(new Uint8Array([b ? 1 : 0]));
+  const str = (s) => {
+    if (s == null) { push(new Uint8Array([0xff, 0xff, 0xff, 0xff])); return; }
+    const b = enc.encode(s); u32(b.byteLength); push(b);
+  };
+  const opt = (v) => (typeof v === 'string' && v.length > 0 ? v : null);
+  push(enc.encode('EASYSSH-VAULT-CANON-V1\0'));
+  const profiles = [...(root.profiles || [])].sort((a, b) => a.id.localeCompare(b.id));
+  u32(profiles.length);
+  for (const p of profiles) {
+    str(p.id); bool(Boolean(p.deleted || p.purged)); bool(Boolean(p.purged));
+    str(p.name || ''); str(p.host || ''); u32(p.port ?? 22); str(p.username || '');
+    str(p.authMethod || 'private_key'); str(p.group || ''); str((p.envTag || 'dev').toLowerCase());
+    str(p.notes || ''); str(opt(p.jumpHostId)); bool(Boolean(p.useSudoForOps)); str(opt(p.keyId));
+    str(p.privateKeyPath || ''); str(opt(p.macAddress)); bool(Boolean(p.keepXrdpRunning));
+  }
+  const secEntries = Object.entries(root.secrets || {}).sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([pid, v]) => [pid, opt(v.password), opt(v.passphrase)]).filter(([, pw, pp]) => pw || pp);
+  u32(secEntries.length);
+  for (const [pid, pw, pp] of secEntries) { str(pid); str(pw); str(pp); }
+  const keys = [...(root.keys || [])].sort((a, b) => a.id.localeCompare(b.id));
+  u32(keys.length);
+  for (const k of keys) {
+    str(k.id); bool(Boolean(k.deleted || k.purged)); bool(Boolean(k.purged));
+    str(k.name || ''); str(k.keyType || ''); str(k.privatePem || ''); str(k.publicKey || ''); str(opt(k.passphrase));
+  }
+  const buf = new Uint8Array(total); let off = 0; for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+  const dig = await crypto.subtle.digest('SHA-256', buf);
+  return [...new Uint8Array(dig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const sampleA = {
+  exportedAt: '2026-01-01T00:00:00Z',
+  profiles: [
+    { id: 'p2', name: 'B', host: '2.2.2.2', port: 22, username: 'root', authMethod: 'password', updatedAt: '2026-01-01T00:00:00Z' },
+    { id: 'p1', name: 'A', host: '1.1.1.1', port: 22, username: 'ubuntu', authMethod: 'private_key', updatedAt: '2026-01-01T00:00:00Z', deleted: false },
+  ],
+  secrets: { p2: { password: 'pw', passphrase: '' } },
+  keys: [{ id: 'k1', name: 'Main', keyType: 'ssh-ed25519', privatePem: 'PEM', publicKey: 'PUB', updatedAt: '2026-01-01T00:00:00Z' }],
+};
+const sampleB = {
+  exportedAt: '2026-12-25T12:00:00Z',
+  profiles: [
+    { id: 'p1', name: 'A', host: '1.1.1.1', port: 22, username: 'ubuntu', authMethod: 'private_key', updatedAt: '2026-12-25T12:00:00Z', deleted: false },
+    { id: 'p2', name: 'B', host: '2.2.2.2', port: 22, username: 'root', authMethod: 'password', updatedAt: '2026-12-25T12:00:00Z', lastConnected: '2026-12-25T12:00:00Z' },
+  ],
+  secrets: { p2: { password: 'pw' } },
+  keys: [{ id: 'k1', name: 'Main', keyType: 'ssh-ed25519', privatePem: 'PEM', publicKey: 'PUB', updatedAt: '2026-12-25T12:00:00Z' }],
+};
+const hashA = await canonicalHash(sampleA);
+assert.equal(hashA, await canonicalHash(sampleB), 'canonical hash must ignore timestamps');
+assert.equal(hashA, 'f5ded4539592b505d0188f8f5dd55415cdf01564fb305231e6d317a75ed53b32', 'canonical hash must match Rust/Kotlin');
+
 console.log('PASS: TypeScript/WebCrypto vault vectors match Rust byte-for-byte.');

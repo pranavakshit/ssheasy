@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use base64::{engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD}, Engine};
 use easyssh_core::crypto::{
-    decrypt_aead, derive_master_keys, encrypt_aead, export_encrypted_backup, generate_dek,
-    generate_salt, import_encrypted_backup, BackupFileEnvelope, CipherBlob, KdfParams,
+    canonical_vault_hash_from_json, decrypt_aead, derive_master_keys, encrypt_aead,
+    export_encrypted_backup, generate_dek, generate_salt, import_encrypted_backup,
+    BackupFileEnvelope, CipherBlob, KdfParams,
 };
 use zeroize::Zeroize;
 use std::collections::HashMap;
@@ -34,6 +35,62 @@ struct ProtectedKeyRecord {
     passphrase_dpapi: Option<String>,
     warning: Option<String>,
     updated_at: String,
+    #[serde(default)]
+    deleted: bool,
+    #[serde(default)]
+    deleted_at: Option<String>,
+    #[serde(default)]
+    purged: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncMetaState {
+    pub last_synced_hash: Option<String>,
+    pub last_synced_cloud_version: Option<i64>,
+    pub last_synced_at_utc: Option<String>,
+    pub local_saved_at_utc: Option<String>,
+    pub local_saved_tz_offset_minutes: Option<i32>,
+    pub local_saved_tz_name: Option<String>,
+    pub local_dirty: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycleBinItem {
+    pub kind: String, // "profile" | "key"
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub deleted_at: String,
+    pub days_remaining: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultSummaryInfo {
+    pub hash: String,
+    pub active_hosts: usize,
+    pub active_keys: usize,
+    pub recycle_bin_count: usize,
+    pub saved_at_utc: Option<String>,
+    pub saved_tz_offset_minutes: Option<i32>,
+    pub saved_tz_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSyncStatus {
+    pub has_sync_secret: bool,
+    pub meta: SyncMetaState,
+    pub local_summary: VaultSummaryInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudVaultPreview {
+    pub payload_json: String,
+    pub summary: VaultSummaryInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +126,10 @@ struct DiskState {
     refresh_token_dpapi: Option<String>,
     #[serde(default)]
     trusted_2fa_token_dpapi: Option<String>,
+    #[serde(default)]
+    vault_sync_secret_dpapi: Option<String>,
+    #[serde(default)]
+    sync_meta: SyncMetaState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +354,77 @@ impl AppStore {
         fs::rename(&tmp, &inner.path).map_err(|e| e.to_string())
     }
 
+    pub fn flush(&self) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap();
+        if !guard.configured {
+            return Ok(());
+        }
+        self.save_locked(&guard)
+    }
+
+    fn touch_local_change_locked(&self, guard: &mut StoreInner) {
+        let now_utc = Utc::now().to_rfc3339();
+        let offset_mins = chrono::Local::now().offset().local_minus_utc() / 60;
+        guard.state.sync_meta.local_saved_at_utc = Some(now_utc);
+        guard.state.sync_meta.local_saved_tz_offset_minutes = Some(offset_mins);
+        guard.state.sync_meta.local_dirty = true;
+    }
+
+    fn prune_expired_tombstones_locked(&self, guard: &mut StoreInner) {
+        let cutoff = Utc::now() - chrono::Duration::days(30);
+        let purge_cut = Utc::now() - chrono::Duration::days(60);
+        let mut to_scrub_secrets: Vec<String> = Vec::new();
+        guard.state.profiles.retain(|p| {
+            if !p.deleted {
+                return true;
+            }
+            let ts = p.deleted_at.unwrap_or(p.updated_at);
+            ts > purge_cut
+        });
+        for p in &mut guard.state.profiles {
+            if p.deleted && !p.purged {
+                let ts = p.deleted_at.unwrap_or(p.updated_at);
+                if ts <= cutoff {
+                    p.purged = true;
+                    to_scrub_secrets.push(p.id.clone());
+                }
+            }
+        }
+        for id in to_scrub_secrets {
+            guard.state.secrets.remove(&id);
+        }
+        guard.state.keys.retain(|k| {
+            if !k.deleted {
+                return true;
+            }
+            let dt = k
+                .deleted_at
+                .as_deref()
+                .or(Some(k.updated_at.as_str()))
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(Utc::now);
+            dt > purge_cut
+        });
+        for k in &mut guard.state.keys {
+            if k.deleted && !k.purged {
+                let dt = k
+                    .deleted_at
+                    .as_deref()
+                    .or(Some(k.updated_at.as_str()))
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+                if dt <= cutoff {
+                    k.purged = true;
+                    k.private_pem_dpapi.clear();
+                    k.public_key.clear();
+                    k.passphrase_dpapi = None;
+                }
+            }
+        }
+    }
+
     pub fn list_profiles(&self) -> Vec<ConnectionProfile> {
         let guard = self.inner.lock().unwrap();
         let mut out: Vec<_> = guard.state.profiles.iter().filter(|p| !p.deleted).cloned().collect();
@@ -323,6 +455,8 @@ impl AppStore {
         }
         p.updated_at = Utc::now();
         p.deleted = false;
+        p.deleted_at = None;
+        p.purged = false;
 
         if let Some(pos) = guard.state.profiles.iter().position(|x| x.id == p.id) {
             guard.state.profiles[pos] = p.clone();
@@ -342,13 +476,14 @@ impl AppStore {
             }
         }
 
+        self.touch_local_change_locked(&mut guard);
         self.save_locked(&guard)?;
         Ok(p)
     }
 
     pub fn mark_connected(&self, id: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == id) {
+        if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == id && !p.deleted) {
             p.last_connected = Some(Utc::now());
             p.updated_at = Utc::now();
             self.save_locked(&guard)?;
@@ -358,25 +493,66 @@ impl AppStore {
 
     pub fn delete_profile(&self, id: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap();
-        guard.state.profiles.retain(|p| p.id != id);
+        let now = Utc::now();
+        if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == id) {
+            p.deleted = true;
+            p.deleted_at = Some(now);
+            p.updated_at = now;
+            p.purged = false;
+        }
+        self.prune_expired_tombstones_locked(&mut guard);
+        self.touch_local_change_locked(&mut guard);
+        self.save_locked(&guard)
+    }
+
+    pub fn restore_profile(&self, id: &str) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        let now = Utc::now();
+        if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == id && !p.purged) {
+            p.deleted = false;
+            p.deleted_at = None;
+            p.updated_at = now;
+        }
+        self.touch_local_change_locked(&mut guard);
+        self.save_locked(&guard)
+    }
+
+    pub fn purge_profile(&self, id: &str) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        let now = Utc::now();
+        if let Some(p) = guard.state.profiles.iter_mut().find(|p| p.id == id) {
+            p.deleted = true;
+            p.purged = true;
+            p.deleted_at = Some(now);
+            p.updated_at = now;
+        }
         guard.state.secrets.remove(id);
+        self.prune_expired_tombstones_locked(&mut guard);
+        self.touch_local_change_locked(&mut guard);
         self.save_locked(&guard)
     }
 
     pub fn save_imported_profiles(&self, profiles: Vec<ConnectionProfile>) -> Result<Vec<ConnectionProfile>, String> {
         let mut guard = self.inner.lock().unwrap();
         for p in &profiles {
-            if !guard.state.profiles.iter().any(|existing| existing.host == p.host && existing.username == p.username && existing.port == p.port) {
+            if !guard.state.profiles.iter().any(|existing| !existing.deleted && existing.host == p.host && existing.username == p.username && existing.port == p.port) {
                 guard.state.profiles.push(p.clone());
             }
         }
+        self.touch_local_change_locked(&mut guard);
         self.save_locked(&guard)?;
         Ok(profiles)
     }
 
     pub fn list_keys(&self) -> Vec<StoredKeySummary> {
         let guard = self.inner.lock().unwrap();
-        guard.state.keys.iter().map(key_summary).collect()
+        guard
+            .state
+            .keys
+            .iter()
+            .filter(|k| !k.deleted && !k.purged)
+            .map(key_summary)
+            .collect()
     }
 
     pub fn get_key_blob(&self, id: &str) -> Result<StoredKeyBlob, String> {
@@ -385,7 +561,7 @@ impl AppStore {
             .state
             .keys
             .iter()
-            .find(|k| k.id == id)
+            .find(|k| k.id == id && !k.deleted && !k.purged)
             .ok_or_else(|| "Key not found".to_string())?;
         let priv_pem = dpapi::unprotect_secret(&rec.private_pem_dpapi)?.to_string();
         let passphrase = match &rec.passphrase_dpapi {
@@ -401,6 +577,8 @@ impl AppStore {
             passphrase,
             updated_at: Utc::now(),
             deleted: false,
+            deleted_at: None,
+            purged: false,
         })
     }
 
@@ -425,18 +603,102 @@ impl AppStore {
             },
             warning,
             updated_at: Utc::now().to_rfc3339(),
+            deleted: false,
+            deleted_at: None,
+            purged: false,
         };
         let summary = key_summary(&rec);
         let mut guard = self.inner.lock().unwrap();
         guard.state.keys.push(rec);
+        self.touch_local_change_locked(&mut guard);
         self.save_locked(&guard)?;
         Ok(summary)
     }
 
     pub fn delete_key(&self, id: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap();
-        guard.state.keys.retain(|k| k.id != id);
+        let now = Utc::now().to_rfc3339();
+        if let Some(k) = guard.state.keys.iter_mut().find(|k| k.id == id) {
+            k.deleted = true;
+            k.deleted_at = Some(now.clone());
+            k.updated_at = now;
+            k.purged = false;
+        }
+        self.prune_expired_tombstones_locked(&mut guard);
+        self.touch_local_change_locked(&mut guard);
         self.save_locked(&guard)
+    }
+
+    pub fn restore_key(&self, id: &str) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        if let Some(k) = guard.state.keys.iter_mut().find(|k| k.id == id && !k.purged) {
+            k.deleted = false;
+            k.deleted_at = None;
+            k.updated_at = now;
+        }
+        self.touch_local_change_locked(&mut guard);
+        self.save_locked(&guard)
+    }
+
+    pub fn purge_key(&self, id: &str) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        if let Some(k) = guard.state.keys.iter_mut().find(|k| k.id == id) {
+            k.deleted = true;
+            k.purged = true;
+            k.deleted_at = Some(now.clone());
+            k.updated_at = now;
+            k.private_pem_dpapi.clear();
+            k.public_key.clear();
+            k.passphrase_dpapi = None;
+        }
+        self.prune_expired_tombstones_locked(&mut guard);
+        self.touch_local_change_locked(&mut guard);
+        self.save_locked(&guard)
+    }
+
+    pub fn list_recycle_bin(&self) -> Vec<RecycleBinItem> {
+        let mut guard = self.inner.lock().unwrap();
+        self.prune_expired_tombstones_locked(&mut guard);
+        let now = Utc::now();
+        let mut out = Vec::new();
+        for p in &guard.state.profiles {
+            if p.deleted && !p.purged {
+                let dt = p.deleted_at.unwrap_or(p.updated_at);
+                let elapsed_days = (now - dt).num_days().max(0);
+                out.push(RecycleBinItem {
+                    kind: "profile".to_string(),
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    detail: format!("{}@{}:{}", p.username, p.host, p.port),
+                    deleted_at: dt.to_rfc3339(),
+                    days_remaining: (30 - elapsed_days).max(0),
+                });
+            }
+        }
+        for k in &guard.state.keys {
+            if k.deleted && !k.purged {
+                let dt = k
+                    .deleted_at
+                    .as_deref()
+                    .or(Some(k.updated_at.as_str()))
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or(now);
+                let elapsed_days = (now - dt).num_days().max(0);
+                out.push(RecycleBinItem {
+                    kind: "key".to_string(),
+                    id: k.id.clone(),
+                    name: k.name.clone(),
+                    detail: k.key_type.clone(),
+                    deleted_at: dt.to_rfc3339(),
+                    days_remaining: (30 - elapsed_days).max(0),
+                });
+            }
+        }
+        out.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
+        out
     }
 
     pub fn list_known_hosts(&self) -> Vec<KnownHostEntry> {
@@ -517,9 +779,61 @@ impl AppStore {
     pub fn clear_refresh_token(&self, also_clear_trusted_2fa: bool) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap();
         guard.state.refresh_token_dpapi = None;
+        guard.state.vault_sync_secret_dpapi = None;
+        guard.state.sync_meta = SyncMetaState::default();
         if also_clear_trusted_2fa {
             guard.state.trusted_2fa_token_dpapi = None;
         }
+        self.save_locked(&guard)
+    }
+
+    pub fn get_sync_secret(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .state
+            .vault_sync_secret_dpapi
+            .as_deref()
+            .and_then(|b| dpapi::unprotect_secret(b).ok())
+            .map(|z| z.to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_sync_secret(&self, secret: Option<String>, tz_name: Option<String>) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.state.vault_sync_secret_dpapi = match secret {
+            Some(s) if !s.is_empty() => Some(dpapi::protect_secret(&s)?),
+            _ => None,
+        };
+        if let Some(tz) = tz_name.filter(|s| !s.trim().is_empty()) {
+            guard.state.sync_meta.local_saved_tz_name = Some(tz);
+        }
+        self.save_locked(&guard)
+    }
+
+    pub fn get_sync_status(&self) -> Result<DesktopSyncStatus, String> {
+        let pt = self.export_decrypted_vault_json()?;
+        let guard = self.inner.lock().unwrap();
+        let has_sync_secret = guard
+            .state
+            .vault_sync_secret_dpapi
+            .as_deref()
+            .and_then(|b| dpapi::unprotect_secret(b).ok())
+            .map(|z| !z.is_empty())
+            .unwrap_or(false);
+        let summary = summarize_vault_json(&pt, None)?;
+        Ok(DesktopSyncStatus {
+            has_sync_secret,
+            meta: guard.state.sync_meta.clone(),
+            local_summary: summary,
+        })
+    }
+
+    pub fn mark_synced(&self, hash: String, cloud_version: i64) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        guard.state.sync_meta.last_synced_hash = Some(hash);
+        guard.state.sync_meta.last_synced_cloud_version = Some(cloud_version);
+        guard.state.sync_meta.last_synced_at_utc = Some(Utc::now().to_rfc3339());
+        guard.state.sync_meta.local_dirty = false;
         self.save_locked(&guard)
     }
 
@@ -527,14 +841,26 @@ impl AppStore {
         let guard = self.inner.lock().unwrap();
         let mut secrets_map: HashMap<String, serde_json::Value> = HashMap::new();
         for (id, sec) in &guard.state.secrets {
+            let is_purged = guard.state.profiles.iter().any(|p| &p.id == id && p.purged);
+            if is_purged {
+                continue;
+            }
             let pwd = sec.password_dpapi.as_deref().and_then(|b| dpapi::unprotect_secret(b).ok()).map(|z| z.to_string());
             let pass = sec.passphrase_dpapi.as_deref().and_then(|b| dpapi::unprotect_secret(b).ok()).map(|z| z.to_string());
             secrets_map.insert(id.clone(), serde_json::json!({ "password": pwd, "passphrase": pass }));
         }
         let mut keys_out: Vec<serde_json::Value> = Vec::new();
         for k in &guard.state.keys {
-            let pem = dpapi::unprotect_secret(&k.private_pem_dpapi).map(|z| z.to_string()).unwrap_or_default();
-            let pass = k.passphrase_dpapi.as_deref().and_then(|b| dpapi::unprotect_secret(b).ok()).map(|z| z.to_string());
+            let pem = if k.purged || k.private_pem_dpapi.is_empty() {
+                String::new()
+            } else {
+                dpapi::unprotect_secret(&k.private_pem_dpapi).map(|z| z.to_string()).unwrap_or_default()
+            };
+            let pass = if k.purged {
+                None
+            } else {
+                k.passphrase_dpapi.as_deref().and_then(|b| dpapi::unprotect_secret(b).ok()).map(|z| z.to_string())
+            };
             keys_out.push(serde_json::json!({
                 "id": k.id,
                 "name": k.name,
@@ -542,15 +868,31 @@ impl AppStore {
                 "privatePem": pem,
                 "publicKey": k.public_key,
                 "passphrase": pass,
-                "fingerprint": fingerprint_openssh_pub(&k.public_key),
+                "fingerprint": if k.public_key.is_empty() { String::new() } else { fingerprint_openssh_pub(&k.public_key) },
                 "warning": k.warning,
                 "updatedAt": k.updated_at,
-                "deleted": false,
+                "deleted": k.deleted,
+                "deletedAt": k.deleted_at,
+                "purged": k.purged,
             }));
         }
+        let saved_utc = guard
+            .state
+            .sync_meta
+            .local_saved_at_utc
+            .clone()
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        let saved_offset = guard
+            .state
+            .sync_meta
+            .local_saved_tz_offset_minutes
+            .unwrap_or_else(|| chrono::Local::now().offset().local_minus_utc() / 60);
         serde_json::to_string(&serde_json::json!({
             "schemaVersion": 1,
             "exportedAt": Utc::now().to_rfc3339(),
+            "savedAtUtc": saved_utc,
+            "savedTzOffsetMinutes": saved_offset,
+            "savedTzName": guard.state.sync_meta.local_saved_tz_name,
             "profiles": guard.state.profiles,
             "secrets": secrets_map,
             "keys": keys_out,
@@ -558,6 +900,146 @@ impl AppStore {
             "preferences": guard.state.preferences,
         }))
         .map_err(|e| e.to_string())
+    }
+
+    pub fn replace_with_cloud_vault_json(
+        &self,
+        raw_json: &str,
+        cloud_version: i64,
+    ) -> Result<usize, String> {
+        let v: serde_json::Value =
+            serde_json::from_str(raw_json).map_err(|e| format!("Invalid vault payload: {e}"))?;
+        let hash = canonical_vault_hash_from_json(raw_json).map_err(|e| e.to_string())?;
+        let mut guard = self.inner.lock().unwrap();
+        guard.state.profiles.clear();
+        guard.state.secrets.clear();
+        guard.state.keys.clear();
+
+        let mut count = 0usize;
+        if let Some(arr) = v.get("profiles").and_then(|x| x.as_array()) {
+            for item in arr {
+                let Ok(p) = serde_json::from_value::<ConnectionProfile>(item.clone()) else {
+                    continue;
+                };
+                if !p.deleted && !p.purged {
+                    count += 1;
+                }
+                guard.state.profiles.push(p);
+            }
+        }
+        if let Some(obj) = v.get("secrets").and_then(|x| x.as_object()) {
+            for (id, sec) in obj {
+                if guard.state.profiles.iter().any(|p| &p.id == id && p.purged) {
+                    continue;
+                }
+                let entry = guard.state.secrets.entry(id.clone()).or_default();
+                if let Some(pwd) = sec.get("password").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    entry.password_dpapi = Some(dpapi::protect_secret(pwd)?);
+                }
+                if let Some(pass) = sec.get("passphrase").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    entry.passphrase_dpapi = Some(dpapi::protect_secret(pass)?);
+                }
+            }
+        }
+        if let Some(arr) = v.get("keys").and_then(|x| x.as_array()) {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                let purged = item.get("purged").and_then(|x| x.as_bool()).unwrap_or(false);
+                let deleted = item.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false) || purged;
+                let pem = item.get("privatePem").and_then(|x| x.as_str()).unwrap_or("");
+                if !purged && pem.is_empty() {
+                    continue;
+                }
+                let pass = item.get("passphrase").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
+                let rec = ProtectedKeyRecord {
+                    id: id.to_string(),
+                    name: item.get("name").and_then(|x| x.as_str()).unwrap_or("Imported Key").to_string(),
+                    key_type: item.get("keyType").and_then(|x| x.as_str()).unwrap_or("ssh-ed25519").to_string(),
+                    private_pem_dpapi: if purged { String::new() } else { dpapi::protect_secret(pem)? },
+                    public_key: if purged {
+                        String::new()
+                    } else {
+                        item.get("publicKey").and_then(|x| x.as_str()).unwrap_or("").to_string()
+                    },
+                    passphrase_dpapi: if purged {
+                        None
+                    } else {
+                        match pass {
+                            Some(s) => Some(dpapi::protect_secret(s)?),
+                            None => None,
+                        }
+                    },
+                    warning: item.get("warning").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    updated_at: item.get("updatedAt").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    deleted,
+                    deleted_at: item.get("deletedAt").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    purged,
+                };
+                if !rec.deleted && !rec.purged {
+                    count += 1;
+                }
+                guard.state.keys.push(rec);
+            }
+        }
+        if let Some(arr) = v.get("knownHosts").and_then(|x| x.as_array()) {
+            for item in arr {
+                let Ok(kh) = serde_json::from_value::<KnownHostEntry>(item.clone()) else {
+                    continue;
+                };
+                if let Some(pos) = guard.state.known_hosts.iter().position(|e| e.host_key_id == kh.host_key_id) {
+                    if kh.last_seen >= guard.state.known_hosts[pos].last_seen {
+                        guard.state.known_hosts[pos] = kh;
+                    }
+                } else {
+                    guard.state.known_hosts.push(kh);
+                }
+            }
+        }
+        self.prune_expired_tombstones_locked(&mut guard);
+        guard.state.sync_meta.last_synced_hash = Some(hash);
+        guard.state.sync_meta.last_synced_cloud_version = Some(cloud_version);
+        guard.state.sync_meta.last_synced_at_utc = Some(Utc::now().to_rfc3339());
+        guard.state.sync_meta.local_saved_at_utc = v
+            .get("savedAtUtc")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| Some(Utc::now().to_rfc3339()));
+        if let Some(off) = v.get("savedTzOffsetMinutes").and_then(|x| x.as_i64()) {
+            guard.state.sync_meta.local_saved_tz_offset_minutes = Some(off as i32);
+        }
+        if let Some(tz) = v.get("savedTzName").and_then(|x| x.as_str()) {
+            guard.state.sync_meta.local_saved_tz_name = Some(tz.to_string());
+        }
+        guard.state.sync_meta.local_dirty = false;
+        self.save_locked(&guard)?;
+        Ok(count)
+    }
+
+    pub fn decrypt_cloud_preview_json(
+        &self,
+        ciphertext_b64: &str,
+        nonce_b64: &str,
+        kdf_salt_b64: &str,
+        client_wrapped_dek_b64: &str,
+        email: &str,
+        password: &str,
+        server_updated_at: Option<&str>,
+    ) -> Result<CloudVaultPreview, String> {
+        let pt = decrypt_cloud_payload_raw(
+            ciphertext_b64,
+            nonce_b64,
+            kdf_salt_b64,
+            client_wrapped_dek_b64,
+            email,
+            password,
+        )?;
+        let summary = summarize_vault_json(&pt, server_updated_at)?;
+        Ok(CloudVaultPreview {
+            payload_json: pt,
+            summary,
+        })
     }
 
     pub fn merge_decrypted_vault_json(&self, raw_json: &str) -> Result<usize, String> {
@@ -593,22 +1075,31 @@ impl AppStore {
         if let Some(arr) = v.get("keys").and_then(|x| x.as_array()) {
             for item in arr {
                 let Some(id) = item.get("id").and_then(|x| x.as_str()) else { continue };
+                let purged = item.get("purged").and_then(|x| x.as_bool()).unwrap_or(false);
+                let deleted = item.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false) || purged;
                 let pem = item.get("privatePem").and_then(|x| x.as_str()).unwrap_or("");
-                if pem.is_empty() { continue; }
+                if !purged && pem.is_empty() { continue; }
                 let pass = item.get("passphrase").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
                 let upd = item.get("updatedAt").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let rec = ProtectedKeyRecord {
                     id: id.to_string(),
                     name: item.get("name").and_then(|x| x.as_str()).unwrap_or("Imported Key").to_string(),
                     key_type: item.get("keyType").and_then(|x| x.as_str()).unwrap_or("ssh-ed25519").to_string(),
-                    private_pem_dpapi: dpapi::protect_secret(pem)?,
-                    public_key: item.get("publicKey").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                    passphrase_dpapi: match pass {
-                        Some(s) => Some(dpapi::protect_secret(s)?),
-                        None => None,
+                    private_pem_dpapi: if purged { String::new() } else { dpapi::protect_secret(pem)? },
+                    public_key: if purged { String::new() } else { item.get("publicKey").and_then(|x| x.as_str()).unwrap_or("").to_string() },
+                    passphrase_dpapi: if purged {
+                        None
+                    } else {
+                        match pass {
+                            Some(s) => Some(dpapi::protect_secret(s)?),
+                            None => None,
+                        }
                     },
                     warning: item.get("warning").and_then(|x| x.as_str()).map(|s| s.to_string()),
                     updated_at: upd.clone(),
+                    deleted,
+                    deleted_at: item.get("deletedAt").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    purged,
                 };
                 if let Some(pos) = guard.state.keys.iter().position(|e| e.id == id) {
                     if upd >= guard.state.keys[pos].updated_at {
@@ -633,6 +1124,8 @@ impl AppStore {
                 }
             }
         }
+        self.prune_expired_tombstones_locked(&mut guard);
+        self.touch_local_change_locked(&mut guard);
         self.save_locked(&guard)?;
         Ok(count)
     }
@@ -697,28 +1190,105 @@ impl AppStore {
         email: &str,
         password: &str,
     ) -> Result<usize, String> {
-        let salt = B64.decode(kdf_salt_b64).map_err(|_| "Invalid vault salt".to_string())?;
-        let meta_raw = B64.decode(client_wrapped_dek_b64).map_err(|_| "Invalid vault metadata".to_string())?;
-        let meta: serde_json::Value = serde_json::from_slice(&meta_raw).map_err(|_| "Corrupt vault metadata".to_string())?;
-        let params: KdfParams = serde_json::from_value(meta["kdfParams"].clone()).map_err(|_| "Invalid KDF params".to_string())?;
-        let wrapped: CipherBlob = serde_json::from_value(meta["wrappedDek"].clone()).map_err(|_| "Invalid wrapped DEK".to_string())?;
-        let aad = meta["aad"].as_str().ok_or_else(|| "Missing vault AAD".to_string())?;
-        let derived = derive_master_keys(email, password, &salt, &params).map_err(|e| e.to_string())?;
-        let dek_pt = decrypt_aead(&derived.kek, &wrapped, aad.as_bytes()).map_err(|e| e.to_string())?;
-        if dek_pt.len() != 32 {
-            return Err("Invalid unwrapped DEK length".to_string());
-        }
-        let mut dek = [0u8; 32];
-        dek.copy_from_slice(&dek_pt);
-        let blob = CipherBlob {
-            nonce_b64: nonce_b64.to_string(),
-            ciphertext_b64: ciphertext_b64.to_string(),
-        };
-        let pt = decrypt_aead(&dek, &blob, aad.as_bytes()).map_err(|e| e.to_string())?;
-        dek.zeroize();
-        let s = std::str::from_utf8(&pt).map_err(|_| "Corrupt UTF-8 inside cloud vault".to_string())?;
-        self.merge_decrypted_vault_json(s)
+        let s = decrypt_cloud_payload_raw(
+            ciphertext_b64,
+            nonce_b64,
+            kdf_salt_b64,
+            client_wrapped_dek_b64,
+            email,
+            password,
+        )?;
+        self.merge_decrypted_vault_json(&s)
     }
+}
+
+fn decrypt_cloud_payload_raw(
+    ciphertext_b64: &str,
+    nonce_b64: &str,
+    kdf_salt_b64: &str,
+    client_wrapped_dek_b64: &str,
+    email: &str,
+    password: &str,
+) -> Result<String, String> {
+    let salt = B64.decode(kdf_salt_b64).map_err(|_| "Invalid vault salt".to_string())?;
+    let meta_raw = B64
+        .decode(client_wrapped_dek_b64)
+        .map_err(|_| "Invalid vault metadata".to_string())?;
+    let meta: serde_json::Value =
+        serde_json::from_slice(&meta_raw).map_err(|_| "Corrupt vault metadata".to_string())?;
+    let params: KdfParams =
+        serde_json::from_value(meta["kdfParams"].clone()).map_err(|_| "Invalid KDF params".to_string())?;
+    let wrapped: CipherBlob =
+        serde_json::from_value(meta["wrappedDek"].clone()).map_err(|_| "Invalid wrapped DEK".to_string())?;
+    let aad = meta["aad"].as_str().ok_or_else(|| "Missing vault AAD".to_string())?;
+    let derived = derive_master_keys(email, password, &salt, &params).map_err(|e| e.to_string())?;
+    let dek_pt = decrypt_aead(&derived.kek, &wrapped, aad.as_bytes()).map_err(|e| e.to_string())?;
+    if dek_pt.len() != 32 {
+        return Err("Invalid unwrapped DEK length".to_string());
+    }
+    let mut dek = [0u8; 32];
+    dek.copy_from_slice(&dek_pt);
+    let blob = CipherBlob {
+        nonce_b64: nonce_b64.to_string(),
+        ciphertext_b64: ciphertext_b64.to_string(),
+    };
+    let pt = decrypt_aead(&dek, &blob, aad.as_bytes()).map_err(|e| e.to_string())?;
+    dek.zeroize();
+    String::from_utf8(pt.to_vec()).map_err(|_| "Corrupt UTF-8 inside cloud vault".to_string())
+}
+
+fn summarize_vault_json(raw_json: &str, fallback_utc: Option<&str>) -> Result<VaultSummaryInfo, String> {
+    let hash = canonical_vault_hash_from_json(raw_json).map_err(|e| e.to_string())?;
+    let v: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("Invalid vault JSON: {e}"))?;
+    let mut active_hosts = 0usize;
+    let mut recycle = 0usize;
+    if let Some(arr) = v.get("profiles").and_then(|x| x.as_array()) {
+        for p in arr {
+            let purged = p.get("purged").and_then(|x| x.as_bool()).unwrap_or(false);
+            let deleted = p.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false);
+            if !purged && !deleted {
+                active_hosts += 1;
+            } else if deleted && !purged {
+                recycle += 1;
+            }
+        }
+    }
+    let mut active_keys = 0usize;
+    if let Some(arr) = v.get("keys").and_then(|x| x.as_array()) {
+        for k in arr {
+            let purged = k.get("purged").and_then(|x| x.as_bool()).unwrap_or(false);
+            let deleted = k.get("deleted").and_then(|x| x.as_bool()).unwrap_or(false);
+            if !purged && !deleted {
+                active_keys += 1;
+            } else if deleted && !purged {
+                recycle += 1;
+            }
+        }
+    }
+    let saved_at_utc = v
+        .get("savedAtUtc")
+        .and_then(|x| x.as_str())
+        .or_else(|| v.get("exportedAt").and_then(|x| x.as_str()))
+        .or(fallback_utc)
+        .map(|s| s.to_string());
+    let saved_tz_offset_minutes = v
+        .get("savedTzOffsetMinutes")
+        .and_then(|x| x.as_i64())
+        .map(|n| n as i32);
+    let saved_tz_name = v
+        .get("savedTzName")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    Ok(VaultSummaryInfo {
+        hash,
+        active_hosts,
+        active_keys,
+        recycle_bin_count: recycle,
+        saved_at_utc,
+        saved_tz_offset_minutes,
+        saved_tz_name,
+    })
 }
 
 pub fn fingerprint_openssh_pub(pub_line: &str) -> String {

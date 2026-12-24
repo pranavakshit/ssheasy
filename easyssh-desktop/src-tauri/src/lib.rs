@@ -13,10 +13,16 @@ use easyssh_core::models::{
 use easyssh_core::parsers::parse_ssh_config;
 use ops::{ContainerListResult, MonitorSnapshot, MonitorState};
 use session::{DiagnosticsResult, OpenSessionResult, SessionManager};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use store::{AppStore, DataDirStatus, ProfileDraft, StoredKeySummary};
-use tauri::{AppHandle, Manager, State, Theme};
+use store::{
+    AppStore, CloudVaultPreview, DataDirStatus, DesktopSyncStatus, ProfileDraft, RecycleBinItem,
+    StoredKeySummary,
+};
+use tauri::{AppHandle, Emitter, Manager, State, Theme, WindowEvent};
 use tunnels::{ActiveTunnelInfo, TunnelManager};
+
+static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 
 struct AppState {
     store: Arc<AppStore>,
@@ -38,6 +44,16 @@ fn save_profile(state: State<'_, AppState>, draft: ProfileDraft) -> Result<Conne
 #[tauri::command]
 fn delete_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.store.delete_profile(&id)
+}
+
+#[tauri::command]
+fn restore_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.store.restore_profile(&id)
+}
+
+#[tauri::command]
+fn purge_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.store.purge_profile(&id)
 }
 
 #[tauri::command]
@@ -74,6 +90,21 @@ fn import_key(
 #[tauri::command]
 fn delete_key(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.store.delete_key(&id)
+}
+
+#[tauri::command]
+fn restore_key(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.store.restore_key(&id)
+}
+
+#[tauri::command]
+fn purge_key(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.store.purge_key(&id)
+}
+
+#[tauri::command]
+fn list_recycle_bin(state: State<'_, AppState>) -> Vec<RecycleBinItem> {
+    state.store.list_recycle_bin()
 }
 
 #[tauri::command]
@@ -599,6 +630,73 @@ fn vault_apply_cloud_pull(
     )
 }
 
+#[tauri::command]
+fn sync_get_status(state: State<'_, AppState>) -> Result<DesktopSyncStatus, String> {
+    state.store.get_sync_status()
+}
+
+#[tauri::command]
+fn sync_get_secret(state: State<'_, AppState>) -> Option<String> {
+    state.store.get_sync_secret()
+}
+
+#[tauri::command]
+fn sync_set_secret(
+    state: State<'_, AppState>,
+    secret: Option<String>,
+    tz_name: Option<String>,
+) -> Result<(), String> {
+    state.store.set_sync_secret(secret, tz_name)
+}
+
+#[tauri::command]
+fn sync_decrypt_cloud_preview(
+    state: State<'_, AppState>,
+    ciphertext_b64: String,
+    nonce_b64: String,
+    kdf_salt_b64: String,
+    client_wrapped_dek_b64: String,
+    email: String,
+    password: String,
+    server_updated_at: Option<String>,
+) -> Result<CloudVaultPreview, String> {
+    state.store.decrypt_cloud_preview_json(
+        &ciphertext_b64,
+        &nonce_b64,
+        &kdf_salt_b64,
+        &client_wrapped_dek_b64,
+        &email,
+        &password,
+        server_updated_at.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn sync_apply_cloud_payload(
+    state: State<'_, AppState>,
+    payload_json: String,
+    cloud_version: i64,
+) -> Result<usize, String> {
+    state.store.replace_with_cloud_vault_json(&payload_json, cloud_version)
+}
+
+#[tauri::command]
+fn sync_mark_pushed(state: State<'_, AppState>, hash: String, cloud_version: i64) -> Result<(), String> {
+    state.store.mark_synced(hash, cloud_version)
+}
+
+#[tauri::command]
+fn sync_flush_local(state: State<'_, AppState>) -> Result<(), String> {
+    state.store.flush()
+}
+
+#[tauri::command]
+fn confirm_app_exit(app: AppHandle, state: State<'_, AppState>) {
+    let _ = state.store.flush();
+    ALLOW_EXIT.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
 pub fn run() {
     let store = Arc::new(AppStore::load().expect("failed to initialize EasySSH local store"));
     let sessions = Arc::new(SessionManager::default());
@@ -615,10 +713,15 @@ pub fn run() {
             list_profiles,
             save_profile,
             delete_profile,
+            restore_profile,
+            purge_profile,
             list_keys,
             generate_ed25519_key,
             import_key,
             delete_key,
+            restore_key,
+            purge_key,
+            list_recycle_bin,
             deploy_public_key,
             import_ssh_config,
             list_known_hosts,
@@ -675,7 +778,25 @@ pub fn run() {
             vault_import_backup_file,
             vault_prepare_cloud_push,
             vault_apply_cloud_pull,
+            sync_get_status,
+            sync_get_secret,
+            sync_set_secret,
+            sync_decrypt_cloud_preview,
+            sync_apply_cloud_payload,
+            sync_mark_pushed,
+            sync_flush_local,
+            confirm_app_exit,
         ])
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let state = window.state::<AppState>();
+                    let _ = state.store.flush();
+                    let _ = window.emit("easyssh-exit-requested", ());
+                }
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running EasySSH desktop application");
 }

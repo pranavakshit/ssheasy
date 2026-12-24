@@ -104,6 +104,10 @@ pub struct ConnectionProfile {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub deleted: bool,
+    #[serde(default)]
+    pub deleted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub purged: bool,
 }
 
 impl ConnectionProfile {
@@ -127,6 +131,8 @@ impl ConnectionProfile {
             last_connected: None,
             updated_at: Utc::now(),
             deleted: false,
+            deleted_at: None,
+            purged: false,
         }
     }
 }
@@ -143,6 +149,10 @@ pub struct StoredKeyBlob {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub deleted: bool,
+    #[serde(default)]
+    pub deleted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub purged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

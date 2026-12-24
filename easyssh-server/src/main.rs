@@ -92,18 +92,15 @@ fn is_native_client(headers: &HeaderMap) -> bool {
 fn auth_response(
     state: &AppState,
     headers: &HeaderMap,
-    user_id: &str,
-    email: &str,
-    recovery_mode: &str,
-    totp_enabled: bool,
+    user: &db::UserRow,
     device_label: &str,
     trusted_device_token: Option<String>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let now = chrono::Utc::now().timestamp();
     let access_token = sign_jwt(
         &JwtClaims {
-            sub: user_id.to_string(),
-            email: email.to_string(),
+            sub: user.id.clone(),
+            email: user.email.clone(),
             iat: now,
             exp: now + 900, // 15 min access token kept in RAM only
         },
@@ -115,17 +112,19 @@ fn auth_response(
     let rt_hash = sha256_hex(&rt);
     state
         .db
-        .create_refresh_session(user_id, &rt_hash, device_label, 30)
+        .create_refresh_session(&user.id, &rt_hash, device_label, 30)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
 
     let native = is_native_client(headers);
     let mut payload = json!({
         "accessToken": access_token,
         "user": {
-            "id": user_id,
-            "email": email,
-            "recoveryMode": recovery_mode,
-            "totpEnabled": totp_enabled,
+            "id": user.id,
+            "email": user.email,
+            "recoveryMode": user.recovery_mode,
+            "totpEnabled": user.totp_enabled,
+            "deletionRequestedAt": user.deletion_requested_at,
+            "deletionScheduledAt": user.deletion_scheduled_at,
         }
     });
     if native {
@@ -145,6 +144,40 @@ fn auth_response(
             .append(header::SET_COOKIE, HeaderValue::from_str(&tc).unwrap());
     }
     Ok(resp)
+}
+
+fn is_deletion_expired(user: &db::UserRow) -> bool {
+    let Some(ref sched) = user.deletion_scheduled_at else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(sched)
+        .map(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+        .unwrap_or(false)
+}
+
+fn require_active_user_row(
+    state: &AppState,
+    claims: &JwtClaims,
+    allow_pending_deletion: bool,
+) -> Result<db::UserRow, (StatusCode, Json<serde_json::Value>)> {
+    let Some(user) = state
+        .db
+        .get_user_by_id(&claims.sub)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?
+    else {
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Account not found" }))));
+    };
+    if is_deletion_expired(&user) {
+        let _ = state.db.hard_delete_account(&user.id);
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Account has been permanently deleted" }))));
+    }
+    if !allow_pending_deletion && user.deletion_scheduled_at.is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Account deletion is scheduled — cancel deletion to resume sync or relay." })),
+        ));
+    }
+    Ok(user)
 }
 
 fn require_user(state: &AppState, headers: &HeaderMap) -> Result<JwtClaims, (StatusCode, Json<serde_json::Value>)> {
@@ -278,10 +311,7 @@ async fn register(
     auth_response(
         &state,
         &headers,
-        &user.id,
-        &user.email,
-        &user.recovery_mode,
-        user.totp_enabled,
+        &user,
         req.device_label.as_deref().unwrap_or("Web/Client"),
         None,
     )
@@ -305,6 +335,10 @@ async fn login(
     else {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid email or password" }))));
     };
+    if is_deletion_expired(&user) {
+        let _ = state.db.hard_delete_account(&user.id);
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid email or password" }))));
+    }
     if !verify_password(&req.password, &user.password_hash) {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid email or password" }))));
     }
@@ -333,10 +367,7 @@ async fn login(
     auth_response(
         &state,
         &headers,
-        &user.id,
-        &user.email,
-        &user.recovery_mode,
-        user.totp_enabled,
+        &user,
         req.device_label.as_deref().unwrap_or("Web/Client"),
         None,
     )
@@ -401,10 +432,7 @@ async fn login_2fa(
     auth_response(
         &state,
         &headers,
-        &user.id,
-        &user.email,
-        &user.recovery_mode,
-        true,
+        &user,
         req.device_label.as_deref().unwrap_or("Web/Client"),
         trusted_tok,
     )
@@ -434,15 +462,16 @@ async fn refresh_token(
     else {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Account not found" }))));
     };
+    if is_deletion_expired(&user) {
+        let _ = state.db.hard_delete_account(&user.id);
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Account has been permanently deleted" }))));
+    }
     // Rotate refresh token
     let _ = state.db.delete_refresh_token(&hash);
     auth_response(
         &state,
         &headers,
-        &user.id,
-        &user.email,
-        &user.recovery_mode,
-        user.totp_enabled,
+        &user,
         body_req.device_label.as_deref().unwrap_or("Rotated Session"),
         None,
     )
@@ -652,6 +681,7 @@ async fn get_vault(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let claims = require_user(&state, &headers)?;
+    let _user = require_active_user_row(&state, &claims, false)?;
     let vault = state
         .db
         .get_vault(&claims.sub)
@@ -666,11 +696,7 @@ async fn put_vault(
     Json(req): Json<PutVaultReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let claims = require_user(&state, &headers)?;
-    let user = state
-        .db
-        .get_user_by_id(&claims.sub)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?
-        .ok_or_else(|| (StatusCode::UNAUTHORIZED, Json(json!({ "error": "User not found" }))))?;
+    let user = require_active_user_row(&state, &claims, false)?;
     let server_wrapped = if user.recovery_mode == "easy_recovery" {
         if let Some(dek_b64) = req.dek_for_easy_recovery_b64.as_deref() {
             let raw = B64
@@ -759,15 +785,21 @@ async fn export_account(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let claims = require_user(&state, &headers)?;
-    let user = state.db.get_user_by_id(&claims.sub).ok().flatten();
+    let user = require_active_user_row(&state, &claims, true)?;
     let vault = state.db.get_vault(&claims.sub).ok().flatten();
     let snapshots = state.db.list_snapshots(&claims.sub).unwrap_or_default();
     let devices = state.db.list_devices(&claims.sub).unwrap_or_default();
     Ok(Json(json!({
         "exportedAt": chrono::Utc::now().to_rfc3339(),
-        "user": user.map(|u| json!({
-            "id": u.id, "email": u.email, "recoveryMode": u.recovery_mode, "totpEnabled": u.totp_enabled, "createdAt": u.created_at
-        })),
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "recoveryMode": user.recovery_mode,
+            "totpEnabled": user.totp_enabled,
+            "createdAt": user.created_at,
+            "deletionRequestedAt": user.deletion_requested_at,
+            "deletionScheduledAt": user.deletion_scheduled_at,
+        },
         "vault": vault,
         "snapshots": snapshots,
         "devices": devices,
@@ -779,6 +811,7 @@ async fn delete_vault_handler(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let claims = require_user(&state, &headers)?;
+    let _ = require_active_user_row(&state, &claims, false)?;
     state
         .db
         .delete_vault(&claims.sub)
@@ -791,15 +824,39 @@ async fn delete_account_handler(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let claims = require_user(&state, &headers)?;
+    let _ = require_active_user_row(&state, &claims, true)?;
+    let (req_at, sched_at) = state
+        .db
+        .schedule_account_deletion(&claims.sub, 30)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let mut resp = Json(json!({
+        "ok": true,
+        "deletionRequested": true,
+        "deletionRequestedAt": req_at,
+        "deletionScheduledAt": sched_at,
+    }))
+    .into_response();
+    let clear_rt = refresh_cookie_header("", 0, state.cfg.cookie_secure);
+    let clear_2fa = trust_2fa_cookie_header("", 0, state.cfg.cookie_secure);
+    resp.headers_mut()
+        .append(header::SET_COOKIE, HeaderValue::from_str(&clear_rt).unwrap());
+    resp.headers_mut()
+        .append(header::SET_COOKIE, HeaderValue::from_str(&clear_2fa).unwrap());
+    Ok(resp)
+}
+
+async fn cancel_account_deletion_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let _ = require_active_user_row(&state, &claims, true)?;
     state
         .db
-        .hard_delete_account(&claims.sub)
+        .cancel_account_deletion(&claims.sub)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
-    let mut resp = Json(json!({ "ok": true, "deleted": true })).into_response();
-    let clear = refresh_cookie_header("", 0, state.cfg.cookie_secure);
-    resp.headers_mut()
-        .append(header::SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
-    Ok(resp)
+    let user = require_active_user_row(&state, &claims, false)?;
+    auth_response(&state, &headers, &user, "Restored Account", None)
 }
 
 async fn ws_ssh_handler(
@@ -816,8 +873,9 @@ async fn ws_ssh_handler(
         return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "Invalid Origin for WebSocket relay" }))));
     }
     let cfg = state.cfg.clone();
+    let db = state.db.clone();
     let counter = state.relay_counter.clone();
-    Ok(ws.on_upgrade(move |socket| relay::handle_relay_socket(socket, cfg, counter)))
+    Ok(ws.on_upgrade(move |socket| relay::handle_relay_socket(socket, cfg, db, counter)))
 }
 
 async fn relay_diagnose(
@@ -827,6 +885,7 @@ async fn relay_diagnose(
     Json(req): Json<DiagnoseReq>,
 ) -> Result<Json<DiagnoseResp>, (StatusCode, Json<serde_json::Value>)> {
     let claims = require_user(&state, &headers)?;
+    let _ = require_active_user_row(&state, &claims, false)?;
     let ip = client_ip(&headers, peer);
     if !state.limiter.check(&format!("diag:{}:{}", claims.sub, ip), 20, 60) {
         return Err((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Rate limit exceeded" }))));
@@ -911,6 +970,7 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/account/devices", get(list_devices))
         .route("/v1/account/export", get(export_account))
         .route("/v1/account", delete(delete_account_handler))
+        .route("/v1/account/cancel-deletion", post(cancel_account_deletion_handler))
         .route("/v1/vault", get(get_vault).put(put_vault).delete(delete_vault_handler))
         .route("/v1/vault/recovery-mode", put(switch_recovery_mode))
         .fallback_service(static_svc)
@@ -928,10 +988,21 @@ async fn main() -> anyhow::Result<()> {
     let db = Db::open(&db_path).map_err(|e| anyhow::anyhow!(e))?;
     let state = AppState {
         cfg: cfg.clone(),
-        db,
+        db: db.clone(),
         limiter: RateLimiter::default(),
         relay_counter: RelayCounter::default(),
     };
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            match db.hard_delete_expired_accounts() {
+                Ok(n) if n > 0 => tracing::info!("Hard-deleted {n} expired scheduled account(s)."),
+                Err(e) => tracing::warn!("Scheduled account deletion sweep error: {e}"),
+                _ => {}
+            }
+        }
+    });
     let app = build_router(state);
     let addr: SocketAddr = cfg.bind_addr.parse()?;
     tracing::info!("EasySSH server listening on http://{addr} (origin={})", cfg.allowed_origin);
@@ -981,6 +1052,28 @@ mod tests {
         assert!(db.is_trusted_2fa_device(&u.id, &h).unwrap());
         assert_eq!(db.revoke_trusted_2fa_devices(&u.id).unwrap(), 1);
         assert!(!db.is_trusted_2fa_device(&u.id, &h).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_account_deletion_cancel_and_expiry() {
+        let dir = std::env::temp_dir().join(format!("easyssh_del_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let u = db.create_user("carol@pranavakshit.in", "hash", "easy_recovery").unwrap();
+        let (_req_at, sched_at) = db.schedule_account_deletion(&u.id, 30).unwrap();
+        let fetched = db.get_user_by_id(&u.id).unwrap().unwrap();
+        assert_eq!(fetched.deletion_scheduled_at.as_deref(), Some(sched_at.as_str()));
+        assert!(!is_deletion_expired(&fetched));
+
+        // Cancel restores cleanly
+        db.cancel_account_deletion(&u.id).unwrap();
+        assert!(db.get_user_by_id(&u.id).unwrap().unwrap().deletion_scheduled_at.is_none());
+
+        // Scheduling in the past triggers automated purge
+        let _ = db.schedule_account_deletion(&u.id, -1).unwrap();
+        assert_eq!(db.hard_delete_expired_accounts().unwrap(), 1);
+        assert!(db.get_user_by_id(&u.id).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

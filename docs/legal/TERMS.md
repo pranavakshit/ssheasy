@@ -21,7 +21,7 @@ The Web SSH Relay at `/ws/ssh` is provided exclusively to enable browser-based S
 EasySSH is provided on a best-effort basis on self-hosted Oracle Cloud infrastructure with no guaranteed uptime SLA. Scheduled maintenance or emergency security patching may temporarily interrupt sync, email reset delivery, or relay availability.
 
 ## 5. Account & Data Deletion
-You may permanently delete your cloud vault or full account at any time inside the app or via `https://easyssh.pranavakshit.in/account/delete`. Live deletion is permanent and irreversible; disaster-recovery database snapshots rotate out within 14 days.
+You may request permanent deletion of your cloud vault or full account at any time inside the app or via `https://easyssh.pranavakshit.in/account/delete`. Account deletion enters a **30-day recoverable grace period** (cancelable anytime by signing in and choosing **Cancel Deletion & Restore Account**) after which all live cloud data is permanently erased; disaster-recovery database snapshots rotate out within 14 days thereafter. Deleted Hosts and SSH Keys stay in the Recycle Bin for 30 days before automatic purge.
 
 ## 6. Intellectual Property
 The EasySSH name, logo, UI design, and original source code remain the property of Pranav Akshit and respective upstream contributors as licensed under the repository `LICENSE` file.

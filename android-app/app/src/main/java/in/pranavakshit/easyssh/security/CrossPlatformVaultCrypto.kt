@@ -1,13 +1,22 @@
 package `in`.pranavakshit.easyssh.security
 
 import com.google.gson.Gson
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.params.Argon2Parameters
 import org.bouncycastle.crypto.params.HKDFParameters
 import org.bouncycastle.util.encoders.Base64
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -35,6 +44,21 @@ data class CloudWrappedMeta(
     val kdfParams: VaultKdfParams,
     val wrappedDek: VaultCipherBlob,
     val aad: String,
+)
+
+data class VaultSummary(
+    val hash: String,
+    val activeHosts: Int,
+    val activeKeys: Int,
+    val recycleBinCount: Int,
+    val savedAtUtc: String?,
+    val savedTzOffsetMinutes: Int?,
+    val savedTzName: String?,
+)
+
+data class ConflictTimestampLines(
+    val currentLocal: String,
+    val originalSaved: String?,
 )
 
 /**
@@ -212,5 +236,296 @@ object CrossPlatformVaultCrypto {
             keys.kek.fill(0)
             keys.authKey.fill(0)
         }
+    }
+
+    fun formatUtcIso(epochMs: Long): String {
+        val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+        sdf.timeZone = TimeZone.getTimeZone("UTC")
+        return sdf.format(Date(epochMs))
+    }
+
+    fun parseUtcIsoMillis(iso: String?): Long? {
+        if (iso.isNullOrBlank()) return null
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+        )
+        val clean = iso.trim().replace(Regex("(\\.\\d{3})\\d+"), "$1")
+        for (pat in patterns) {
+            val sdf = SimpleDateFormat(pat, Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val parsed = runCatching { sdf.parse(clean)?.time }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
+    }
+
+    fun currentTzOffsetMinutes(): Int = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
+    fun currentTzName(): String = TimeZone.getDefault().id
+
+    private fun formatOffsetTag(offsetMins: Int): String {
+        val sign = if (offsetMins >= 0) "+" else "-"
+        val abs = kotlin.math.abs(offsetMins)
+        val hh = (abs / 60).toString().padStart(2, '0')
+        val mm = (abs % 60).toString().padStart(2, '0')
+        return "UTC$sign$hh:$mm"
+    }
+
+    fun formatAtOffset(utcIso: String?, offsetMins: Int, label: String?): String {
+        val ms = parseUtcIsoMillis(utcIso) ?: return utcIso ?: "Unknown time"
+        val shifted = Date(ms + offsetMins * 60_000L)
+        val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val tag = if (!label.isNullOrBlank()) "${formatOffsetTag(offsetMins)} · $label" else formatOffsetTag(offsetMins)
+        return "${sdf.format(shifted)} ($tag)"
+    }
+
+    fun formatConflictTimestampLines(summary: VaultSummary): ConflictTimestampLines {
+        val curOff = currentTzOffsetMinutes()
+        val curTz = currentTzName()
+        val currentLocal = formatAtOffset(summary.savedAtUtc, curOff, curTz)
+        val origOff = summary.savedTzOffsetMinutes
+        val origTz = summary.savedTzName
+        val differs = (origOff != null && origOff != curOff) || (!origTz.isNullOrBlank() && origTz != curTz)
+        val origLine = when {
+            differs && origOff != null -> formatAtOffset(summary.savedAtUtc, origOff, origTz)
+            differs && !origTz.isNullOrBlank() -> formatAtOffset(summary.savedAtUtc, curOff, origTz)
+            else -> null
+        }
+        return ConflictTimestampLines(currentLocal, origLine)
+    }
+
+    private fun optNonEmpty(el: JsonElement?): String? =
+        if (el == null || el.isJsonNull || !el.isJsonPrimitive) null
+        else el.asString.takeIf { it.isNotEmpty() }
+
+    private fun strOrDefault(obj: JsonObject, key: String, def: String = ""): String {
+        val e = obj.get(key)
+        return if (e == null || e.isJsonNull || !e.isJsonPrimitive) def else e.asString
+    }
+
+    private fun boolOrFalse(obj: JsonObject, key: String): Boolean {
+        val e = obj.get(key)
+        return e != null && !e.isJsonNull && e.isJsonPrimitive && runCatching { e.asBoolean }.getOrDefault(false)
+    }
+
+    private fun intOrDefault(obj: JsonObject, key: String, def: Int): Int {
+        val e = obj.get(key)
+        return if (e != null && !e.isJsonNull && e.isJsonPrimitive) runCatching { e.asInt }.getOrDefault(def) else def
+    }
+
+    private fun writeU32Be(out: ByteArrayOutputStream, v: Int) {
+        out.write((v ushr 24) and 0xFF)
+        out.write((v ushr 16) and 0xFF)
+        out.write((v ushr 8) and 0xFF)
+        out.write(v and 0xFF)
+    }
+
+    private fun writeOptStr(out: ByteArrayOutputStream, s: String?) {
+        if (s == null) {
+            out.write(0xFF)
+            out.write(0xFF)
+            out.write(0xFF)
+            out.write(0xFF)
+        } else {
+            val bytes = s.toByteArray(Charsets.UTF_8)
+            writeU32Be(out, bytes.size)
+            out.write(bytes)
+        }
+    }
+
+    fun computeCanonicalVaultHash(vaultJson: String): String {
+        val root = JsonParser.parseString(vaultJson).asJsonObject
+        val out = ByteArrayOutputStream()
+        out.write("EASYSSH-VAULT-CANON-V1\u0000".toByteArray(Charsets.UTF_8))
+
+        data class CP(
+            val id: String,
+            val deleted: Boolean,
+            val purged: Boolean,
+            val name: String,
+            val host: String,
+            val port: Int,
+            val username: String,
+            val authMethod: String,
+            val group: String,
+            val envTag: String,
+            val notes: String,
+            val jumpHostId: String?,
+            val useSudoForOps: Boolean,
+            val keyId: String?,
+            val privateKeyPath: String,
+            val macAddress: String?,
+            val keepXrdpRunning: Boolean,
+        )
+
+        val purgedIds = HashSet<String>()
+        val profiles = ArrayList<CP>()
+        root.getAsJsonArray("profiles")?.forEach { el ->
+            if (!el.isJsonObject) return@forEach
+            val p = el.asJsonObject
+            val id = optNonEmpty(p.get("id")) ?: return@forEach
+            val purged = boolOrFalse(p, "purged")
+            val deleted = boolOrFalse(p, "deleted") || purged
+            if (purged) {
+                purgedIds.add(id)
+                profiles.add(CP(id, true, true, "", "", 22, "", "private_key", "", "dev", "", null, false, null, "", null, false))
+            } else {
+                profiles.add(
+                    CP(
+                        id = id,
+                        deleted = deleted,
+                        purged = false,
+                        name = strOrDefault(p, "name"),
+                        host = strOrDefault(p, "host"),
+                        port = intOrDefault(p, "port", 22),
+                        username = strOrDefault(p, "username"),
+                        authMethod = strOrDefault(p, "authMethod", "private_key"),
+                        group = strOrDefault(p, "group"),
+                        envTag = strOrDefault(p, "envTag", "dev").lowercase(),
+                        notes = strOrDefault(p, "notes"),
+                        jumpHostId = optNonEmpty(p.get("jumpHostId")),
+                        useSudoForOps = boolOrFalse(p, "useSudoForOps"),
+                        keyId = optNonEmpty(p.get("keyId")),
+                        privateKeyPath = strOrDefault(p, "privateKeyPath"),
+                        macAddress = optNonEmpty(p.get("macAddress")),
+                        keepXrdpRunning = boolOrFalse(p, "keepXrdpRunning"),
+                    )
+                )
+            }
+        }
+        profiles.sortBy { it.id }
+        writeU32Be(out, profiles.size)
+        for (p in profiles) {
+            writeOptStr(out, p.id)
+            out.write(if (p.deleted) 1 else 0)
+            out.write(if (p.purged) 1 else 0)
+            writeOptStr(out, p.name)
+            writeOptStr(out, p.host)
+            writeU32Be(out, p.port)
+            writeOptStr(out, p.username)
+            writeOptStr(out, p.authMethod)
+            writeOptStr(out, p.group)
+            writeOptStr(out, p.envTag)
+            writeOptStr(out, p.notes)
+            writeOptStr(out, p.jumpHostId)
+            out.write(if (p.useSudoForOps) 1 else 0)
+            writeOptStr(out, p.keyId)
+            writeOptStr(out, p.privateKeyPath)
+            writeOptStr(out, p.macAddress)
+            out.write(if (p.keepXrdpRunning) 1 else 0)
+        }
+
+        val secrets = ArrayList<Triple<String, String?, String?>>()
+        val secEl = root.get("secrets")
+        if (secEl != null && secEl.isJsonObject) {
+            for ((pid, valEl) in secEl.asJsonObject.entrySet()) {
+                if (pid in purgedIds || !valEl.isJsonObject) continue
+                val obj = valEl.asJsonObject
+                val pw = optNonEmpty(obj.get("password"))
+                val pp = optNonEmpty(obj.get("passphrase"))
+                if (pw != null || pp != null) secrets.add(Triple(pid, pw, pp))
+            }
+        } else if (secEl != null && secEl.isJsonArray) {
+            for (valEl in secEl.asJsonArray) {
+                if (!valEl.isJsonObject) continue
+                val obj = valEl.asJsonObject
+                val pid = optNonEmpty(obj.get("profileId")) ?: continue
+                if (pid in purgedIds) continue
+                val pw = optNonEmpty(obj.get("password"))
+                val pp = optNonEmpty(obj.get("passphrase"))
+                if (pw != null || pp != null) secrets.add(Triple(pid, pw, pp))
+            }
+        }
+        secrets.sortBy { it.first }
+        writeU32Be(out, secrets.size)
+        for ((pid, pw, pp) in secrets) {
+            writeOptStr(out, pid)
+            writeOptStr(out, pw)
+            writeOptStr(out, pp)
+        }
+
+        data class CK(
+            val id: String,
+            val deleted: Boolean,
+            val purged: Boolean,
+            val name: String,
+            val keyType: String,
+            val privatePem: String,
+            val publicKey: String,
+            val passphrase: String?,
+        )
+        val keys = ArrayList<CK>()
+        root.getAsJsonArray("keys")?.forEach { el ->
+            if (!el.isJsonObject) return@forEach
+            val k = el.asJsonObject
+            val id = optNonEmpty(k.get("id")) ?: return@forEach
+            val purged = boolOrFalse(k, "purged")
+            val deleted = boolOrFalse(k, "deleted") || purged
+            if (purged) {
+                keys.add(CK(id, true, true, "", "", "", "", null))
+            } else {
+                keys.add(
+                    CK(
+                        id = id,
+                        deleted = deleted,
+                        purged = false,
+                        name = strOrDefault(k, "name"),
+                        keyType = strOrDefault(k, "keyType"),
+                        privatePem = strOrDefault(k, "privatePem"),
+                        publicKey = strOrDefault(k, "publicKey"),
+                        passphrase = optNonEmpty(k.get("passphrase")),
+                    )
+                )
+            }
+        }
+        keys.sortBy { it.id }
+        writeU32Be(out, keys.size)
+        for (k in keys) {
+            writeOptStr(out, k.id)
+            out.write(if (k.deleted) 1 else 0)
+            out.write(if (k.purged) 1 else 0)
+            writeOptStr(out, k.name)
+            writeOptStr(out, k.keyType)
+            writeOptStr(out, k.privatePem)
+            writeOptStr(out, k.publicKey)
+            writeOptStr(out, k.passphrase)
+        }
+
+        val digest = MessageDigest.getInstance("SHA-256").digest(out.toByteArray())
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun summarizeVaultJson(vaultJson: String, fallbackUtc: String? = null): VaultSummary {
+        val root = JsonParser.parseString(vaultJson).asJsonObject
+        val hash = computeCanonicalVaultHash(vaultJson)
+        var hosts = 0
+        var recycle = 0
+        root.getAsJsonArray("profiles")?.forEach { el ->
+            val p = el.asJsonObject
+            val purged = boolOrFalse(p, "purged")
+            val deleted = boolOrFalse(p, "deleted")
+            if (!purged && !deleted) hosts++ else if (deleted && !purged) recycle++
+        }
+        var keys = 0
+        root.getAsJsonArray("keys")?.forEach { el ->
+            val k = el.asJsonObject
+            val purged = boolOrFalse(k, "purged")
+            val deleted = boolOrFalse(k, "deleted")
+            if (!purged && !deleted) keys++ else if (deleted && !purged) recycle++
+        }
+        val savedAtUtc = optNonEmpty(root.get("savedAtUtc"))
+            ?: optNonEmpty(root.get("exportedAt"))
+            ?: fallbackUtc
+        val offsetEl = root.get("savedTzOffsetMinutes")
+        val savedOffset = if (offsetEl != null && !offsetEl.isJsonNull && offsetEl.isJsonPrimitive) {
+            runCatching { offsetEl.asInt }.getOrNull()
+        } else null
+        val savedTzName = optNonEmpty(root.get("savedTzName"))
+        return VaultSummary(hash, hosts, keys, recycle, savedAtUtc, savedOffset, savedTzName)
     }
 }

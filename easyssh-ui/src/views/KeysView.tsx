@@ -7,11 +7,20 @@ import { getTransport } from '../platform/transport';
 interface KeysViewProps {
   keys: StoredKeySummary[];
   profiles: ConnectionProfile[];
+  recycleCount?: number;
   onRefresh: () => Promise<void>;
+  onOpenRecycleBin?: () => void;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
-export function KeysView({ keys, profiles, onRefresh, onToast }: KeysViewProps) {
+export function KeysView({
+  keys,
+  profiles,
+  recycleCount = 0,
+  onRefresh,
+  onOpenRecycleBin,
+  onToast,
+}: KeysViewProps) {
   const transport = getTransport();
 
   const [genOpen, setGenOpen] = useState(false);
@@ -103,7 +112,13 @@ export function KeysView({ keys, profiles, onRefresh, onToast }: KeysViewProps) 
             Generate Ed25519 key pairs locally and deploy public keys to servers in one click.
           </p>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {onOpenRecycleBin && (
+            <button type="button" className="btn" onClick={onOpenRecycleBin}>
+              <Trash2 size={15} />
+              Recycle Bin{recycleCount > 0 ? ` (${recycleCount})` : ''}
+            </button>
+          )}
           <button type="button" className="btn" onClick={() => setImportOpen(true)}>
             <Upload size={15} />
             Import Key
@@ -148,7 +163,7 @@ export function KeysView({ keys, profiles, onRefresh, onToast }: KeysViewProps) 
                   onClick={async () => {
                     await transport.deleteKey(k.id);
                     await onRefresh();
-                    onToast(`Deleted key "${k.name}".`, 'success');
+                    onToast(`Moved key "${k.name}" to Recycle Bin (30d).`, 'success');
                   }}
                 >
                   <Trash2 size={14} />

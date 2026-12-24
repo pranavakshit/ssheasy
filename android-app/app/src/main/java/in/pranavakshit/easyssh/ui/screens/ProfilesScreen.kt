@@ -57,13 +57,21 @@ fun ProfilesScreen(
     onAddProfile: () -> Unit,
     onEditProfile: (ConnectionProfile) -> Unit,
     onConnect: (ConnectionProfile) -> Unit,
+    onOpenRecycleBin: () -> Unit = {},
+    onReturnToTerminal: () -> Unit = {},
+    onRequestExit: () -> Unit = {},
 ) {
     val profiles by viewModel.profiles.collectAsState(initial = emptyList())
+    val recycleProfiles by viewModel.recycleProfiles.collectAsState()
+    val recycleKeys by viewModel.recycleKeys.collectAsState()
+    val isConnected by viewModel.isConnected.collectAsState()
+    val activeProfile by viewModel.activeProfile.collectAsState()
     val connectionError by viewModel.connectionError.collectAsState()
     val isConnecting by viewModel.isConnecting.collectAsState()
     val handshakeSteps by viewModel.handshakeSteps.collectAsState()
     val hostKeyPrompt by viewModel.hostKeyPrompt.collectAsState()
     val extra = LocalEasySSHColors.current
+    val recycleCount = recycleProfiles.size + recycleKeys.size
 
     var search by remember { mutableStateOf("") }
     var selectedGroup by remember { mutableStateOf("ALL") }
@@ -111,6 +119,22 @@ fun ProfilesScreen(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                             )
                         }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onOpenRecycleBin) {
+                        BadgedBox(
+                            badge = {
+                                if (recycleCount > 0) {
+                                    Badge { Text("$recycleCount") }
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Default.RestoreFromTrash, contentDescription = "Recycle Bin")
+                        }
+                    }
+                    IconButton(onClick = onRequestExit) {
+                        Icon(Icons.Default.PowerSettingsNew, contentDescription = "Exit EasySSH")
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -196,7 +220,10 @@ fun ProfilesScreen(
                             border = BorderStroke(1.dp, extra.border),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onConnect(profile) },
+                                .clickable {
+                                    if (isConnected && activeProfile?.id == profile.id) onReturnToTerminal()
+                                    else onConnect(profile)
+                                },
                         ) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
@@ -266,6 +293,29 @@ fun ProfilesScreen(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                             )
+                                        }
+                                    }
+                                }
+                                if (isConnected && activeProfile?.id == profile.id) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        OutlinedButton(onClick = onReturnToTerminal) {
+                                            Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Open Terminal")
+                                        }
+                                        Button(
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = extra.danger,
+                                                contentColor = androidx.compose.ui.graphics.Color.White,
+                                            ),
+                                            onClick = { viewModel.disconnect() },
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Disconnect")
                                         }
                                     }
                                 }
@@ -364,7 +414,7 @@ fun ProfilesScreen(
             title = { Text("Delete ${target.name}?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Removes this profile and its saved credentials from this device.")
+                    Text("Moves this host to the Recycle Bin for 30 days (recoverable before permanent deletion).")
                     if (needsConfirm) {
                         Box(
                             modifier = Modifier

@@ -4,14 +4,18 @@ import {
   Box,
   FolderOpen,
   KeyRound,
+  Loader2,
   Lock,
   Network,
+  Power,
+  RefreshCw,
   Server,
   Settings,
   Terminal,
   FileCode2,
   UserCircle2,
   Shield,
+  Trash2,
 } from 'lucide-react';
 import { applyTheme, getStoredTheme, subscribeThemeChanges } from './platform/theme';
 import {
@@ -21,6 +25,16 @@ import {
   tryRefreshSession,
   type AuthState,
 } from './platform/authStore';
+import {
+  buildBestEffortKeepaliveSync,
+  formatConflictTimestampLines,
+  getSyncState,
+  resolveSyncConflict,
+  setOnVaultUpdated,
+  subscribeSync,
+  syncNow,
+  type SyncStateSnapshot,
+} from './platform/syncEngine';
 import { getTransport } from './platform/transport';
 import type {
   AppPreferences,
@@ -29,10 +43,14 @@ import type {
   KnownHostEntry,
   NavSection,
   OpenSessionResult,
+  RecycleBinItem,
   StoredKeySummary,
   TerminalTabSession,
   ThemeMode,
 } from './platform/types';
+import { AccountDeletionScreen } from './components/AccountDeletionScreen';
+import { Modal } from './components/Modal';
+import { RecycleBinModal } from './components/RecycleBinModal';
 import { HostsView } from './views/HostsView';
 import { AccountView } from './views/AccountView';
 import { ContainersView } from './views/ContainersView';
@@ -89,8 +107,11 @@ export function App() {
   });
   const [profiles, setProfiles] = useState<ConnectionProfile[]>([]);
   const [keys, setKeys] = useState<StoredKeySummary[]>([]);
+  const [recycleItems, setRecycleItems] = useState<RecycleBinItem[]>([]);
+  const [recycleOpen, setRecycleOpen] = useState(false);
   const [knownHosts, setKnownHosts] = useState<KnownHostEntry[]>([]);
   const [prefs, setPrefs] = useState<AppPreferences>(DEFAULT_PREFS);
+  const prefsRef = useRef<AppPreferences>(DEFAULT_PREFS);
   const [dataDirStatus, setDataDirStatus] = useState<DataDirStatus | null>(null);
   const [portableInput, setPortableInput] = useState('');
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -98,7 +119,15 @@ export function App() {
   const [authState, setAuthStateView] = useState<AuthState>(() => getAuthState());
   const [authChecking, setAuthChecking] = useState(true);
   const [offlineMode, setOfflineMode] = useState(false);
+  const [syncState, setSyncState] = useState<SyncStateSnapshot>(() => getSyncState());
+  const [conflictBusy, setConflictBusy] = useState(false);
+  const [exitDialog, setExitDialog] = useState<{
+    open: boolean;
+    phase: 'syncing' | 'done' | 'error';
+    message: string;
+  }>({ open: false, phase: 'syncing', message: 'Syncing with cloud…' });
   const authInitDoneRef = useRef(false);
+  const manualClosedSessionsRef = useRef<Set<string>>(new Set());
   const hasResetToken =
     typeof window !== 'undefined' && Boolean(new URLSearchParams(window.location.search).get('reset'));
 
@@ -118,6 +147,10 @@ export function App() {
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
   }, [activeSessionId]);
+
+  useEffect(() => {
+    prefsRef.current = prefs;
+  }, [prefs]);
 
   const clearReconnectTimer = useCallback((tabId: string) => {
     const entry = reconnectTimersRef.current.get(tabId);
@@ -154,24 +187,83 @@ export function App() {
     if (status.isPortable && !status.configured) {
       return;
     }
-    const [p, k, kh, pr] = await Promise.all([
+    const [p, k, kh, pr, rb] = await Promise.all([
       transport.listProfiles(),
       transport.listKeys(),
       transport.listKnownHosts(),
       transport.getPreferences(),
+      transport.listRecycleBin(),
     ]);
     setProfiles(p);
     setKeys(k);
     setKnownHosts(kh);
+    setRecycleItems(rb);
     const mergedPrefs = { ...pr, themeMode: pr.themeMode || getStoredTheme() };
     setPrefs(mergedPrefs);
+    prefsRef.current = mergedPrefs;
     if (!authInitDoneRef.current) {
       authInitDoneRef.current = true;
       try {
-        await tryRefreshSession(buildApiBase(mergedPrefs.syncServerUrl));
+        const ok = await tryRefreshSession(buildApiBase(mergedPrefs.syncServerUrl));
+        if (ok) {
+          syncNow(buildApiBase(mergedPrefs.syncServerUrl), 'launch').catch(() => {});
+        }
       } finally {
         setAuthChecking(false);
       }
+    }
+  }, [transport]);
+
+  const runGracefulExit = useCallback(async () => {
+    const apiBase = buildApiBase(prefsRef.current.syncServerUrl);
+    setExitDialog({ open: true, phase: 'syncing', message: 'Syncing with cloud…' });
+    await transport.syncFlushLocal().catch(() => {});
+    const auth = getAuthState();
+    if (!auth.accessToken || !auth.user || auth.user.deletionScheduledAt) {
+      if (transport.isDesktop) {
+        await transport.confirmAppExit();
+      } else {
+        setExitDialog({
+          open: true,
+          phase: 'done',
+          message: 'Local changes saved securely. Safe to close this browser tab.',
+        });
+      }
+      return;
+    }
+    try {
+      const stage = await Promise.race([
+        syncNow(apiBase, 'exit'),
+        new Promise<'timeout'>((resolve) => window.setTimeout(() => resolve('timeout'), 12_000)),
+      ]);
+      if (stage === 'conflict') {
+        setExitDialog((prev) => ({ ...prev, open: false }));
+        return;
+      }
+      if (stage === 'error') {
+        setExitDialog({
+          open: true,
+          phase: 'error',
+          message: getSyncState().error || 'Could not sync with cloud (local copy is saved).',
+        });
+        return;
+      }
+      if (transport.isDesktop) {
+        setExitDialog({ open: true, phase: 'done', message: 'Synced — closing EasySSH…' });
+        await transport.confirmAppExit();
+      } else {
+        setExitDialog({
+          open: true,
+          phase: 'done',
+          message: 'Synced with cloud — safe to close this browser tab.',
+        });
+      }
+    } catch (err) {
+      setExitDialog({
+        open: true,
+        phase: 'error',
+        message: err instanceof Error ? err.message : 'Sync interrupted (local copy is saved).',
+      });
     }
   }, [transport]);
 
@@ -182,6 +274,10 @@ export function App() {
         setOfflineMode(false);
       }
     });
+    const unsubSync = subscribeSync(setSyncState);
+    setOnVaultUpdated(() => {
+      refresh().catch(() => {});
+    });
     refresh().catch((e) => {
       pushToast(String(e), 'error');
       setAuthChecking(false);
@@ -190,6 +286,7 @@ export function App() {
 
     let unData: (() => void) | null = null;
     let unExit: (() => void) | null = null;
+    let unCloseReq: (() => void) | null = null;
 
     const attemptReconnect = (tabId: string, attemptIdx: number, manual = false) => {
       clearReconnectTimer(tabId);
@@ -343,6 +440,10 @@ export function App() {
 
     transport
       .onTerminalExit((sessionId, reason) => {
+        if (manualClosedSessionsRef.current.has(sessionId)) {
+          manualClosedSessionsRef.current.delete(sessionId);
+          return;
+        }
         const tabId = sessionToTabRef.current.get(sessionId);
         if (!tabId) return;
         const specific = cleanExitReason(reason);
@@ -359,14 +460,45 @@ export function App() {
         unExit = fn;
       });
 
+    transport.onExitRequested(() => {
+      void runGracefulExit();
+    }).then((fn) => {
+      unCloseReq = fn;
+    });
+
+    const interval30m = window.setInterval(() => {
+      syncNow(buildApiBase(prefsRef.current.syncServerUrl), 'interval').catch(() => {});
+    }, 30 * 60 * 1000);
+
+    const onPageHide = () => {
+      if (!transport.isDesktop) {
+        buildBestEffortKeepaliveSync(buildApiBase(prefsRef.current.syncServerUrl));
+      } else {
+        transport.syncFlushLocal().catch(() => {});
+      }
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') {
+        transport.syncFlushLocal().catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisChange);
+
     return () => {
       unsubAuth();
+      unsubSync();
+      setOnVaultUpdated(null);
       unsubTheme();
       unData?.();
       unExit?.();
+      unCloseReq?.();
+      window.clearInterval(interval30m);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisChange);
       for (const id of reconnectTimersRef.current.keys()) clearReconnectTimer(id);
     };
-  }, [refresh, pushToast, transport, clearReconnectTimer, writeSystemLine]);
+  }, [refresh, pushToast, transport, clearReconnectTimer, writeSystemLine, runGracefulExit]);
 
   const registerWriter = useCallback((tabId: string, fn: ((data: string) => void) | null) => {
     if (fn) {
@@ -426,6 +558,7 @@ export function App() {
 
   const handleCloseTab = useCallback(
     async (sessionId: string) => {
+      manualClosedSessionsRef.current.add(sessionId);
       const tabId = sessionToTabRef.current.get(sessionId) ?? tabsRef.current.find((t) => t.sessionId === sessionId)?.tabId;
       if (tabId) {
         clearReconnectTimer(tabId);
@@ -441,8 +574,33 @@ export function App() {
         }
         return next;
       });
+      syncNow(buildApiBase(prefsRef.current.syncServerUrl), 'disconnect').catch(() => {});
     },
     [transport, activeSessionId, clearReconnectTimer],
+  );
+
+  const handleDisconnectProfile = useCallback(
+    async (profileId: string) => {
+      const matching = tabsRef.current.filter((t) => t.profile.id === profileId);
+      for (const tab of matching) {
+        manualClosedSessionsRef.current.add(tab.sessionId);
+        clearReconnectTimer(tab.tabId);
+        writersRef.current.delete(tab.tabId);
+        pendingBufRef.current.delete(tab.tabId);
+        sessionToTabRef.current.delete(tab.sessionId);
+        await transport.closeSession(tab.sessionId).catch(() => {});
+      }
+      setTabs((prev) => {
+        const next = prev.filter((t) => t.profile.id !== profileId);
+        if (activeSessionIdRef.current && matching.some((m) => m.sessionId === activeSessionIdRef.current)) {
+          setActiveSessionId(next[next.length - 1]?.sessionId ?? null);
+        }
+        return next;
+      });
+      pushToast(`Disconnected from ${matching[0]?.profile.name ?? 'host'}.`, 'info');
+      syncNow(buildApiBase(prefsRef.current.syncServerUrl), 'disconnect').catch(() => {});
+    },
+    [transport, clearReconnectTimer, pushToast],
   );
 
   const handleThemeChange = useCallback(
@@ -568,7 +726,161 @@ export function App() {
               Save &amp; Launch EasySSH
             </button>
           </div>
-          <div className="toast-container" aria-live="polite">
+          <RecycleBinModal
+        open={recycleOpen}
+        items={recycleItems}
+        onClose={() => setRecycleOpen(false)}
+        onRestore={async (item) => {
+          if (item.kind === 'profile') await transport.restoreProfile(item.id);
+          else await transport.restoreKey(item.id);
+          await refresh();
+          pushToast(`Restored "${item.name}".`, 'success');
+        }}
+        onPurge={async (item) => {
+          if (item.kind === 'profile') await transport.purgeProfile(item.id);
+          else await transport.purgeKey(item.id);
+          await refresh();
+          pushToast(`Permanently deleted "${item.name}".`, 'info');
+        }}
+      />
+
+      {syncState.conflict && (() => {
+        const c = syncState.conflict!;
+        const localTimes = formatConflictTimestampLines(c.localSummary);
+        const cloudTimes = formatConflictTimestampLines(c.cloudSummary);
+        const apiBase = buildApiBase(prefs.syncServerUrl);
+        return (
+          <Modal
+            open
+            title="Sync Conflict — Choose Version to Keep"
+            onClose={() => {}}
+            width="min(580px, calc(100vw - 32px))"
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={conflictBusy}
+                  onClick={async () => {
+                    setConflictBusy(true);
+                    try {
+                      await resolveSyncConflict(apiBase, 'cloud');
+                      pushToast(`Kept cloud version (v${c.cloudVersion}).`, 'success');
+                    } finally {
+                      setConflictBusy(false);
+                    }
+                  }}
+                >
+                  Keep Cloud Version (v{c.cloudVersion})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={conflictBusy}
+                  onClick={async () => {
+                    setConflictBusy(true);
+                    try {
+                      await resolveSyncConflict(apiBase, 'local');
+                      pushToast('Kept local version and updated cloud.', 'success');
+                    } finally {
+                      setConflictBusy(false);
+                    }
+                  }}
+                >
+                  Keep Local Version
+                </button>
+              </>
+            }
+          >
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+              Your local vault and cloud vault have different contents (different canonical hashes). Select which
+              version to keep:
+            </p>
+            <div style={{ display: 'grid', gap: 10 }}>
+              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
+                <strong>Local Version</strong>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  {c.localSummary.activeHosts} host(s) · {c.localSummary.activeKeys} key(s) · {c.localSummary.recycleBinCount} in Recycle Bin
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
+                  Saved (current local time): {localTimes.currentLocal}
+                </div>
+                {localTimes.originalSaved && (
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    Saved (device timezone): {localTimes.originalSaved}
+                  </div>
+                )}
+              </div>
+              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
+                <strong>Cloud Version (v{c.cloudVersion})</strong>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  {c.cloudSummary.activeHosts} host(s) · {c.cloudSummary.activeKeys} key(s) · {c.cloudSummary.recycleBinCount} in Recycle Bin
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
+                  Uploaded (current local time): {cloudTimes.currentLocal}
+                </div>
+                {cloudTimes.originalSaved && (
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    Uploaded (origin timezone): {cloudTimes.originalSaved}
+                  </div>
+                )}
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
+
+      <Modal
+        open={exitDialog.open}
+        title="Exiting EasySSH"
+        onClose={() => {
+          if (exitDialog.phase !== 'syncing') {
+            setExitDialog((p) => ({ ...p, open: false }));
+          }
+        }}
+        width="min(420px, calc(100vw - 32px))"
+        footer={
+          exitDialog.phase === 'error' ? (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  if (transport.isDesktop) void transport.confirmAppExit();
+                  else setExitDialog((p) => ({ ...p, open: false }));
+                }}
+              >
+                {transport.isDesktop ? 'Exit Anyway' : 'Close'}
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => void runGracefulExit()}>
+                Retry
+              </button>
+            </>
+          ) : exitDialog.phase === 'done' && !transport.isDesktop ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
+            >
+              Done
+            </button>
+          ) : undefined
+        }
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          {exitDialog.phase === 'syncing' && <Loader2 size={18} className="spin" />}
+          <span style={{ fontSize: 13.5 }}>{exitDialog.message}</span>
+        </div>
+      </Modal>
+
+      <div className="toast-container" aria-live="polite">
             {toasts.map((t) => (
               <div key={t.id} className={`toast ${t.kind}`}>
                 <span>{t.message}</span>
@@ -626,6 +938,183 @@ export function App() {
               : undefined
           }
         />
+        <RecycleBinModal
+        open={recycleOpen}
+        items={recycleItems}
+        onClose={() => setRecycleOpen(false)}
+        onRestore={async (item) => {
+          if (item.kind === 'profile') await transport.restoreProfile(item.id);
+          else await transport.restoreKey(item.id);
+          await refresh();
+          pushToast(`Restored "${item.name}".`, 'success');
+        }}
+        onPurge={async (item) => {
+          if (item.kind === 'profile') await transport.purgeProfile(item.id);
+          else await transport.purgeKey(item.id);
+          await refresh();
+          pushToast(`Permanently deleted "${item.name}".`, 'info');
+        }}
+      />
+
+      {syncState.conflict && (() => {
+        const c = syncState.conflict!;
+        const localTimes = formatConflictTimestampLines(c.localSummary);
+        const cloudTimes = formatConflictTimestampLines(c.cloudSummary);
+        const apiBase = buildApiBase(prefs.syncServerUrl);
+        return (
+          <Modal
+            open
+            title="Sync Conflict — Choose Version to Keep"
+            onClose={() => {}}
+            width="min(580px, calc(100vw - 32px))"
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={conflictBusy}
+                  onClick={async () => {
+                    setConflictBusy(true);
+                    try {
+                      await resolveSyncConflict(apiBase, 'cloud');
+                      pushToast(`Kept cloud version (v${c.cloudVersion}).`, 'success');
+                    } finally {
+                      setConflictBusy(false);
+                    }
+                  }}
+                >
+                  Keep Cloud Version (v{c.cloudVersion})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={conflictBusy}
+                  onClick={async () => {
+                    setConflictBusy(true);
+                    try {
+                      await resolveSyncConflict(apiBase, 'local');
+                      pushToast('Kept local version and updated cloud.', 'success');
+                    } finally {
+                      setConflictBusy(false);
+                    }
+                  }}
+                >
+                  Keep Local Version
+                </button>
+              </>
+            }
+          >
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+              Your local vault and cloud vault have different contents (different canonical hashes). Select which
+              version to keep:
+            </p>
+            <div style={{ display: 'grid', gap: 10 }}>
+              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
+                <strong>Local Version</strong>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  {c.localSummary.activeHosts} host(s) · {c.localSummary.activeKeys} key(s) · {c.localSummary.recycleBinCount} in Recycle Bin
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
+                  Saved (current local time): {localTimes.currentLocal}
+                </div>
+                {localTimes.originalSaved && (
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    Saved (device timezone): {localTimes.originalSaved}
+                  </div>
+                )}
+              </div>
+              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
+                <strong>Cloud Version (v{c.cloudVersion})</strong>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  {c.cloudSummary.activeHosts} host(s) · {c.cloudSummary.activeKeys} key(s) · {c.cloudSummary.recycleBinCount} in Recycle Bin
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
+                  Uploaded (current local time): {cloudTimes.currentLocal}
+                </div>
+                {cloudTimes.originalSaved && (
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    Uploaded (origin timezone): {cloudTimes.originalSaved}
+                  </div>
+                )}
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
+
+      <Modal
+        open={exitDialog.open}
+        title="Exiting EasySSH"
+        onClose={() => {
+          if (exitDialog.phase !== 'syncing') {
+            setExitDialog((p) => ({ ...p, open: false }));
+          }
+        }}
+        width="min(420px, calc(100vw - 32px))"
+        footer={
+          exitDialog.phase === 'error' ? (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  if (transport.isDesktop) void transport.confirmAppExit();
+                  else setExitDialog((p) => ({ ...p, open: false }));
+                }}
+              >
+                {transport.isDesktop ? 'Exit Anyway' : 'Close'}
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => void runGracefulExit()}>
+                Retry
+              </button>
+            </>
+          ) : exitDialog.phase === 'done' && !transport.isDesktop ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
+            >
+              Done
+            </button>
+          ) : undefined
+        }
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          {exitDialog.phase === 'syncing' && <Loader2 size={18} className="spin" />}
+          <span style={{ fontSize: 13.5 }}>{exitDialog.message}</span>
+        </div>
+      </Modal>
+
+      <div className="toast-container" aria-live="polite">
+          {toasts.map((t) => (
+            <div key={t.id} className={`toast ${t.kind}`}>
+              <span>{t.message}</span>
+            </div>
+          ))}
+        </div>
+      </>
+    );
+  }
+
+  if (authState.accessToken && authState.user?.deletionScheduledAt) {
+    return (
+      <>
+        <AccountDeletionScreen
+          apiBase={buildApiBase(prefs.syncServerUrl)}
+          user={authState.user}
+          onToast={pushToast}
+          onRestored={() => {
+            refresh().catch(() => {});
+            syncNow(buildApiBase(prefs.syncServerUrl), 'launch').catch(() => {});
+          }}
+        />
         <div className="toast-container" aria-live="polite">
           {toasts.map((t) => (
             <div key={t.id} className={`toast ${t.kind}`}>
@@ -649,6 +1138,25 @@ export function App() {
           </span>
         </div>
         <div className="topbar-right">
+          {authState.accessToken && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              title={syncState.lastSyncedAtUtc ? `Last synced: ${new Date(syncState.lastSyncedAtUtc).toLocaleString()}` : 'Sync cloud vault'}
+              onClick={() => syncNow(buildApiBase(prefs.syncServerUrl), 'manual')}
+            >
+              <RefreshCw size={12} className={syncState.stage === 'syncing' ? 'spin' : undefined} />
+              <span>
+                {syncState.stage === 'syncing'
+                  ? 'Syncing…'
+                  : syncState.stage === 'conflict'
+                    ? 'Conflict'
+                    : syncState.stage === 'error'
+                      ? 'Sync Error'
+                      : 'Synced'}
+              </span>
+            </button>
+          )}
           <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
             <Lock size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
             Zero telemetry
@@ -670,10 +1178,23 @@ export function App() {
 
         <div className="nav-group-label">Security</div>
         {navItem('keys', 'SSH Keys', KeyRound, String(keys.length))}
+        <button
+          type="button"
+          className="nav-item"
+          onClick={() => setRecycleOpen(true)}
+        >
+          <Trash2 size={16} />
+          <span>Recycle Bin</span>
+          {recycleItems.length > 0 && <span className="nav-badge">{recycleItems.length}</span>}
+        </button>
 
         <div className="sidebar-footer">
           {navItem('account', 'Account & Sync', UserCircle2)}
           {navItem('settings', 'Settings', Settings)}
+          <button type="button" className="nav-item" onClick={() => void runGracefulExit()}>
+            <Power size={16} />
+            <span>Exit &amp; Sync</span>
+          </button>
         </div>
       </nav>
 
@@ -682,8 +1203,12 @@ export function App() {
           <HostsView
             profiles={profiles}
             keys={keys}
+            tabs={tabs}
+            recycleCount={recycleItems.length}
             onRefresh={refresh}
             onOpenTerminal={handleOpenTerminal}
+            onDisconnectProfile={handleDisconnectProfile}
+            onOpenRecycleBin={() => setRecycleOpen(true)}
             onToast={pushToast}
           />
         )}
@@ -758,10 +1283,23 @@ export function App() {
           />
         )}
         {section === 'keys' && (
-          <KeysView keys={keys} profiles={profiles} onRefresh={refresh} onToast={pushToast} />
+          <KeysView
+            keys={keys}
+            profiles={profiles}
+            recycleCount={recycleItems.length}
+            onRefresh={refresh}
+            onOpenRecycleBin={() => setRecycleOpen(true)}
+            onToast={pushToast}
+          />
         )}
         {section === 'account' && (
-          <AccountView prefs={prefs} onToast={pushToast} onVaultRestored={refresh} />
+          <AccountView
+            prefs={prefs}
+            recycleCount={recycleItems.length}
+            onOpenRecycleBin={() => setRecycleOpen(true)}
+            onToast={pushToast}
+            onVaultRestored={refresh}
+          />
         )}
         {section === 'settings' && (
           <SettingsView
@@ -775,6 +1313,160 @@ export function App() {
           />
         )}
       </main>
+
+      <RecycleBinModal
+        open={recycleOpen}
+        items={recycleItems}
+        onClose={() => setRecycleOpen(false)}
+        onRestore={async (item) => {
+          if (item.kind === 'profile') await transport.restoreProfile(item.id);
+          else await transport.restoreKey(item.id);
+          await refresh();
+          pushToast(`Restored "${item.name}".`, 'success');
+        }}
+        onPurge={async (item) => {
+          if (item.kind === 'profile') await transport.purgeProfile(item.id);
+          else await transport.purgeKey(item.id);
+          await refresh();
+          pushToast(`Permanently deleted "${item.name}".`, 'info');
+        }}
+      />
+
+      {syncState.conflict && (() => {
+        const c = syncState.conflict!;
+        const localTimes = formatConflictTimestampLines(c.localSummary);
+        const cloudTimes = formatConflictTimestampLines(c.cloudSummary);
+        const apiBase = buildApiBase(prefs.syncServerUrl);
+        return (
+          <Modal
+            open
+            title="Sync Conflict — Choose Version to Keep"
+            onClose={() => {}}
+            width="min(580px, calc(100vw - 32px))"
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={conflictBusy}
+                  onClick={async () => {
+                    setConflictBusy(true);
+                    try {
+                      await resolveSyncConflict(apiBase, 'cloud');
+                      pushToast(`Kept cloud version (v${c.cloudVersion}).`, 'success');
+                    } finally {
+                      setConflictBusy(false);
+                    }
+                  }}
+                >
+                  Keep Cloud Version (v{c.cloudVersion})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={conflictBusy}
+                  onClick={async () => {
+                    setConflictBusy(true);
+                    try {
+                      await resolveSyncConflict(apiBase, 'local');
+                      pushToast('Kept local version and updated cloud.', 'success');
+                    } finally {
+                      setConflictBusy(false);
+                    }
+                  }}
+                >
+                  Keep Local Version
+                </button>
+              </>
+            }
+          >
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+              Your local vault and cloud vault have different contents (different canonical hashes). Select which
+              version to keep:
+            </p>
+            <div style={{ display: 'grid', gap: 10 }}>
+              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
+                <strong>Local Version</strong>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  {c.localSummary.activeHosts} host(s) · {c.localSummary.activeKeys} key(s) · {c.localSummary.recycleBinCount} in Recycle Bin
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
+                  Saved (current local time): {localTimes.currentLocal}
+                </div>
+                {localTimes.originalSaved && (
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    Saved (device timezone): {localTimes.originalSaved}
+                  </div>
+                )}
+              </div>
+              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
+                <strong>Cloud Version (v{c.cloudVersion})</strong>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                  {c.cloudSummary.activeHosts} host(s) · {c.cloudSummary.activeKeys} key(s) · {c.cloudSummary.recycleBinCount} in Recycle Bin
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
+                  Uploaded (current local time): {cloudTimes.currentLocal}
+                </div>
+                {cloudTimes.originalSaved && (
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    Uploaded (origin timezone): {cloudTimes.originalSaved}
+                  </div>
+                )}
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
+
+      <Modal
+        open={exitDialog.open}
+        title="Exiting EasySSH"
+        onClose={() => {
+          if (exitDialog.phase !== 'syncing') {
+            setExitDialog((p) => ({ ...p, open: false }));
+          }
+        }}
+        width="min(420px, calc(100vw - 32px))"
+        footer={
+          exitDialog.phase === 'error' ? (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  if (transport.isDesktop) void transport.confirmAppExit();
+                  else setExitDialog((p) => ({ ...p, open: false }));
+                }}
+              >
+                {transport.isDesktop ? 'Exit Anyway' : 'Close'}
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => void runGracefulExit()}>
+                Retry
+              </button>
+            </>
+          ) : exitDialog.phase === 'done' && !transport.isDesktop ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
+            >
+              Done
+            </button>
+          ) : undefined
+        }
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          {exitDialog.phase === 'syncing' && <Loader2 size={18} className="spin" />}
+          <span style={{ fontSize: 13.5 }}>{exitDialog.message}</span>
+        </div>
+      </Modal>
 
       <div className="toast-container" aria-live="polite">
         {toasts.map((t) => (

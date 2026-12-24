@@ -10,6 +10,7 @@ import {
   EyeOff,
   KeyRound,
   LogOut,
+  RefreshCw,
   Shield,
   ShieldAlert,
   Trash2,
@@ -32,11 +33,21 @@ import {
   updateAuthUser,
   type AuthState,
 } from '../platform/authStore';
+import {
+  clearSyncOnSignOut,
+  getSyncState,
+  rememberSyncPassword,
+  subscribeSync,
+  syncNow,
+  type SyncStateSnapshot,
+} from '../platform/syncEngine';
 import { getTransport } from '../platform/transport';
 import type { AppPreferences, RecoveryMode } from '../platform/types';
 
 interface AccountViewProps {
   prefs: AppPreferences;
+  recycleCount?: number;
+  onOpenRecycleBin?: () => void;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
   onVaultRestored?: () => void;
   fullScreenGate?: boolean;
@@ -46,6 +57,8 @@ interface AccountViewProps {
 
 export function AccountView({
   prefs,
+  recycleCount = 0,
+  onOpenRecycleBin,
   onToast,
   onVaultRestored,
   fullScreenGate = false,
@@ -81,6 +94,7 @@ export function AccountView({
   const [trustDevice30Days, setTrustDevice30Days] = useState(true);
 
   // Cloud vault state
+  const [syncState, setSyncState] = useState<SyncStateSnapshot>(() => getSyncState());
   const [vaultVersion, setVaultVersion] = useState<number>(0);
   const [vaultPass, setVaultPass] = useState('');
   const [snapshotCount, setSnapshotCount] = useState<number>(0);
@@ -101,11 +115,15 @@ export function AccountView({
   const [deleteEmailConfirm, setDeleteEmailConfirm] = useState('');
 
   useEffect(() => {
-    const unsub = subscribeAuth(setAuth);
+    const unsubAuth = subscribeAuth(setAuth);
+    const unsubSync = subscribeSync(setSyncState);
     if (!fullScreenGate && !getAuthState().accessToken && authTab !== 'reset') {
       tryRefreshSession(apiBase).catch(() => {});
     }
-    return unsub;
+    return () => {
+      unsubAuth();
+      unsubSync();
+    };
   }, [apiBase, authTab, fullScreenGate]);
 
   useEffect(() => {
@@ -159,11 +177,13 @@ export function AccountView({
         onToast('Enter your 6-digit authenticator code or backup code.', 'info');
       } else {
         await persistNativeAuthTokens(data.refreshToken, data.trustedDeviceToken);
+        await rememberSyncPassword(password);
         setAuthState({ accessToken: data.accessToken, user: data.user });
         setVaultPass(password);
         setPassword('');
         onToast('Signed in to EasySSH Sync.', 'success');
         onAuthenticated?.();
+        syncNow(apiBase, 'launch').catch(() => {});
       }
     } catch (err) {
       onToast(String(err), 'error');
@@ -194,6 +214,7 @@ export function AccountView({
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || '2FA verification failed');
       await persistNativeAuthTokens(data.refreshToken, data.trustedDeviceToken);
+      await rememberSyncPassword(password);
       setAuthState({ accessToken: data.accessToken, user: data.user });
       setChallengeId(null);
       setOtpCode('');
@@ -206,6 +227,7 @@ export function AccountView({
         'success',
       );
       onAuthenticated?.();
+      syncNow(apiBase, 'launch').catch(() => {});
     } catch (err) {
       onToast(String(err), 'error');
     } finally {
@@ -234,11 +256,13 @@ export function AccountView({
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'Registration failed');
       await persistNativeAuthTokens(data.refreshToken, data.trustedDeviceToken);
+      await rememberSyncPassword(password);
       setAuthState({ accessToken: data.accessToken, user: data.user });
       setVaultPass(password);
       setPassword('');
       onToast('Account created.', 'success');
       onAuthenticated?.();
+      syncNow(apiBase, 'launch').catch(() => {});
     } catch (err) {
       onToast(String(err), 'error');
     } finally {
@@ -308,6 +332,7 @@ export function AccountView({
       false,
     ).catch(() => {});
     await clearNativeAuthTokens(false);
+    await clearSyncOnSignOut();
     clearAuthState(true);
     setVaultPass('');
     onToast('Signed out.', 'info');
@@ -496,17 +521,21 @@ export function AccountView({
 
   const handleHardDelete = async () => {
     const resp = await apiFetch(apiBase, '/v1/account', { method: 'DELETE' });
+    const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      const data = await resp.json().catch(() => ({}));
       onToast(data.error || 'Delete failed', 'error');
       return;
     }
     await clearNativeAuthTokens(true);
-    clearAuthState(true);
+    await clearSyncOnSignOut();
+    updateAuthUser({
+      deletionRequestedAt: data.deletionRequestedAt ?? new Date().toISOString(),
+      deletionScheduledAt: data.deletionScheduledAt ?? new Date(Date.now() + 30 * 86400_000).toISOString(),
+    });
     setVaultPass('');
     setDeleteOpen(false);
     setDeleteEmailConfirm('');
-    onToast('Account and all cloud data permanently deleted.', 'success');
+    onToast('Account scheduled for deletion in 30 days.', 'info');
   };
 
   const offlineBackupCard = (
@@ -577,13 +606,30 @@ export function AccountView({
 
         <div className="settings-stack">
           <section className="settings-section">
-            <h2><CloudUpload size={15} style={{ verticalAlign: -2, marginRight: 6 }} />Cloud Vault Sync</h2>
+            <h2><CloudUpload size={15} style={{ verticalAlign: -2, marginRight: 6 }} />Automatic Cloud Sync</h2>
             <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              Cloud version: <strong>v{vaultVersion}</strong> · Snapshots stored: <strong>{snapshotCount}/10</strong>
+              Auto-syncs on launch, every 30 minutes, on every SSH disconnect, and when exiting.{' '}
+              Cloud version: <strong>v{syncState.cloudVersion || vaultVersion}</strong> · Snapshots:{' '}
+              <strong>{syncState.snapshotCount || snapshotCount}/10</strong>
+              {syncState.lastSyncedAtUtc
+                ? ` · Last synced: ${new Date(syncState.lastSyncedAtUtc).toLocaleString()}`
+                : ''}
               {!transport.isDesktop && ' · Active session also unlocks live /ws/ssh connections.'}
             </p>
+            {syncState.stage === 'needs_unlock' && (
+              <div className="alert alert-warning">
+                <AlertTriangle size={15} />
+                <span>Enter your account password once below to unlock automatic encrypted cloud sync on this device.</span>
+              </div>
+            )}
+            {syncState.error && (
+              <div className="alert alert-danger">
+                <ShieldAlert size={15} />
+                <span>{syncState.error}</span>
+              </div>
+            )}
             <div className="field">
-              <label htmlFor="vault-pass">Vault Encryption Password (RAM only)</label>
+              <label htmlFor="vault-pass">Vault Encryption Password (only needed to unlock or override)</label>
               <input
                 id="vault-pass"
                 type="password"
@@ -591,16 +637,39 @@ export function AccountView({
                 autoComplete="current-password"
                 value={vaultPass}
                 onChange={(e) => setVaultPass(e.target.value)}
-                placeholder="Your EasySSH password to lock/unlock vault"
+                placeholder="Your EasySSH password to unlock/encrypt vault"
               />
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button type="button" className="btn btn-primary" disabled={busy} onClick={handlePushVault}>
-                <CloudUpload size={14} /> Push Vault to Cloud
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || syncState.stage === 'syncing'}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    if (vaultPass) await rememberSyncPassword(vaultPass);
+                    const stage = await syncNow(apiBase, vaultPass ? 'unlock' : 'manual');
+                    if (stage === 'synced') onToast('Cloud & local vaults are in sync.', 'success');
+                    else if (stage === 'needs_unlock') onToast('Enter your password above first.', 'error');
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <RefreshCw size={14} /> {syncState.stage === 'syncing' ? 'Syncing…' : 'Sync Now'}
+              </button>
+              <button type="button" className="btn" disabled={busy} onClick={handlePushVault}>
+                <CloudUpload size={14} /> Force Push
               </button>
               <button type="button" className="btn" disabled={busy} onClick={handlePullVault}>
-                <CloudDownload size={14} /> Pull &amp; Restore from Cloud
+                <CloudDownload size={14} /> Force Pull
               </button>
+              {onOpenRecycleBin && (
+                <button type="button" className="btn" onClick={onOpenRecycleBin}>
+                  <Trash2 size={14} /> Recycle Bin{recycleCount > 0 ? ` (${recycleCount})` : ''}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn"
@@ -845,7 +914,7 @@ export function AccountView({
           }
         >
           <div className="alert alert-danger">
-            <ShieldAlert size={16} /> Transactionally deletes your account, vault, snapshots, devices, and 2FA codes. Cannot be undone.
+            <ShieldAlert size={16} /> Schedules permanent deletion in <strong>30 days</strong> and pauses all sync/relay sessions. Sign back in within 30 days to cancel; after 30 days, your account, vault, snapshots, devices, and 2FA codes are permanently erased.
           </div>
           <div className="field">
             <label htmlFor="del-email">Type <code>{user.email}</code> to confirm</label>

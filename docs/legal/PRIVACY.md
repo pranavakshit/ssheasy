@@ -35,12 +35,12 @@ If you create an optional EasySSH cloud account (`https://easyssh.pranavakshit.i
 - **Your Rights:**
   - **Access & Portability:** Download a machine-readable JSON export of your account record and encrypted vault via **Account → Export Data** (`GET /v1/account/export`), or export offline `.easyssh` encrypted backups anytime.
   - **Correction & Mode Switching:** Update recovery mode or rotate keys anytime in Account settings.
-  - **Erasure / Hard Deletion:** Permanently delete your vault (`DELETE /v1/vault`) or your entire account (`DELETE /v1/account` or `https://easyssh.pranavakshit.in/account/delete`). Hard deletion runs inside a single database transaction and removes your live user row, vault, all snapshots, sessions, refresh tokens, device entries, and 2FA secrets immediately.
+  - **Erasure / Delayed Hard Deletion (30-Day Grace Period):** Request deletion of your vault (`DELETE /v1/vault`) or your entire account (`DELETE /v1/account` or `https://easyssh.pranavakshit.in/account/delete`). Account deletion immediately revokes active sessions/trusted 2FA devices and schedules permanent deletion **30 days** later; signing back in during that window lets you view the live `dd:hh:mm:ss` countdown and cancel deletion if desired. Once the 30-day timer expires, a single database transaction permanently erases your user row, vault, snapshots, sessions, refresh tokens, device entries, and 2FA secrets. Deleted Hosts and SSH Keys inside your vault are likewise held in a recoverable Recycle Bin for 30 days (unless you purge them permanently earlier).
   - **Grievance Redressal:** Contact Pranav Akshit at `pranav@pranavakshit.in`. We respond within timelines required by India's DPDP Act 2023 and GDPR (typically within 30 days).
 
 ## 5. Retention & Security Measures
-- Active account data is retained until you request deletion; expired refresh sessions are purged automatically.
-- **Database backups:** Automated compressed SQLite snapshots (`chmod 600`, stored apart from the isolated `recovery_kms_key`) are retained for **14 days** for disaster recovery on our self-hosted Oracle Cloud VM. Live records are erased immediately on account deletion; prior snapshots age out automatically within 14 days.
+- Active account data is retained until you request deletion; expired refresh sessions are purged automatically, and accounts with expired 30-day deletion requests are purged automatically.
+- **Database backups:** Automated compressed SQLite snapshots (`chmod 600`, stored apart from the isolated `recovery_kms_key`) are retained for **14 days** for disaster recovery on our self-hosted Oracle Cloud VM. Live records are erased when the 30-day deletion window expires; prior database snapshots age out automatically within 14 days thereafter.
 - All client-server traffic is encrypted with TLS (HTTPS/WSS), strict `HttpOnly; Secure; SameSite=Strict` refresh cookies, SSRF IP filtering, origin checks, and rate limiting.
 
 ## 6. Children's Privacy & Changes

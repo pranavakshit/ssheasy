@@ -5,6 +5,8 @@ export interface AccountUser {
   email: string;
   recoveryMode: RecoveryMode;
   totpEnabled: boolean;
+  deletionRequestedAt?: string | null;
+  deletionScheduledAt?: string | null;
 }
 
 export interface AuthState {
