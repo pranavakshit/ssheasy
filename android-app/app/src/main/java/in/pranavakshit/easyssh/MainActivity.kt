@@ -16,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Key
@@ -33,6 +34,7 @@ import `in`.pranavakshit.easyssh.data.ConnectionProfile
 import `in`.pranavakshit.easyssh.ui.MainViewModel
 import `in`.pranavakshit.easyssh.ui.screens.ExplorerScreen
 import `in`.pranavakshit.easyssh.ui.screens.KeysScreen
+import `in`.pranavakshit.easyssh.ui.screens.MonitorScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfileEditorScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfilesScreen
 import `in`.pranavakshit.easyssh.ui.screens.SettingsScreen
@@ -186,19 +188,25 @@ fun ConnectedScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                     onClick = { selectedTab = 0 },
                 )
                 NavigationBarItem(
-                    icon = { Icon(Icons.Default.Folder, contentDescription = "Explorer") },
-                    label = { Text("Explorer") },
+                    icon = { Icon(Icons.Default.Folder, contentDescription = "SFTP") },
+                    label = { Text("SFTP") },
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
+                )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.BarChart, contentDescription = "Monitor") },
+                    label = { Text("Monitor") },
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
                 )
             }
         },
     ) { padding ->
         Box(modifier = Modifier.padding(padding)) {
-            if (selectedTab == 0) {
-                TerminalScreen(viewModel = viewModel, onDisconnect = onDisconnect)
-            } else {
-                ExplorerScreen(viewModel = viewModel, onDisconnect = onDisconnect)
+            when (selectedTab) {
+                0 -> TerminalScreen(viewModel = viewModel, onDisconnect = onDisconnect)
+                1 -> ExplorerScreen(viewModel = viewModel, onDisconnect = onDisconnect)
+                else -> MonitorScreen(viewModel = viewModel)
             }
         }
     }

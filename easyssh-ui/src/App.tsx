@@ -27,6 +27,7 @@ import type {
 } from './platform/types';
 import { HostsView } from './views/HostsView';
 import { KeysView } from './views/KeysView';
+import { MonitorView } from './views/MonitorView';
 import { SettingsView } from './views/SettingsView';
 import { SftpView } from './views/SftpView';
 import { TerminalView } from './views/TerminalView';
@@ -49,11 +50,6 @@ interface Toast {
 }
 
 const PHASE_COPY: Partial<Record<NavSection, { title: string; phase: string; desc: string }>> = {
-  monitor: {
-    title: 'Server Monitor',
-    phase: 'Phase 4',
-    desc: 'Live CPU/per-core sparklines, RAM/Swap, Disk, Network RX/TX, Listening Ports, GPU, Processes, Systemd, and Security Posture.',
-  },
   containers: {
     title: 'Containers',
     phase: 'Phase 5',
@@ -321,6 +317,13 @@ export function App() {
           <SftpView
             session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
             pollSecs={prefs.sftpPollSecs}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'monitor' && (
+          <MonitorView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            defaultIntervalSecs={prefs.monitorIntervalSecs}
             onToast={pushToast}
           />
         )}

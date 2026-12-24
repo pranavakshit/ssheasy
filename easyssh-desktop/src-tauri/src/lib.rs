@@ -1,11 +1,16 @@
 mod dpapi;
+mod ops;
 mod session;
 mod sftp;
 mod ssh;
 mod store;
 
-use easyssh_core::models::{AppPreferences, ConnectionProfile, KnownHostEntry, ThemeMode};
+use easyssh_core::models::{
+    AppPreferences, ConnectionProfile, KnownHostEntry, ProcessInfo, SecurityPosture, SystemdUnit,
+    ThemeMode,
+};
 use easyssh_core::parsers::parse_ssh_config;
+use ops::{ContainerListResult, MonitorSnapshot, MonitorState};
 use session::{DiagnosticsResult, OpenSessionResult, SessionManager};
 use std::sync::Arc;
 use store::{AppStore, ProfileDraft, StoredKeySummary};
@@ -14,6 +19,7 @@ use tauri::{AppHandle, Manager, State, Theme};
 struct AppState {
     store: Arc<AppStore>,
     sessions: Arc<SessionManager>,
+    monitor: Arc<MonitorState>,
 }
 
 #[tauri::command]
@@ -283,11 +289,183 @@ async fn sftp_download_bytes(
     sftp::download_bytes(state.sessions.clone(), &session_id, &remote_path).await
 }
 
+#[tauri::command]
+async fn monitor_snapshot(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<MonitorSnapshot, String> {
+    ops::fetch_monitor_snapshot(state.sessions.clone(), state.monitor.clone(), &session_id).await
+}
+
+#[tauri::command]
+async fn ops_list_processes(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<ProcessInfo>, String> {
+    ops::list_processes(state.sessions.clone(), &session_id).await
+}
+
+#[tauri::command]
+async fn ops_kill_process(
+    state: State<'_, AppState>,
+    session_id: String,
+    pid: u32,
+    signal: String,
+    use_sudo: bool,
+) -> Result<(), String> {
+    ops::kill_process(state.sessions.clone(), &session_id, pid, &signal, use_sudo).await
+}
+
+#[tauri::command]
+async fn ops_list_systemd(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<SystemdUnit>, String> {
+    ops::list_systemd_units(state.sessions.clone(), &session_id).await
+}
+
+#[tauri::command]
+async fn ops_systemd_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    unit: String,
+    action: String,
+    use_sudo: bool,
+) -> Result<(), String> {
+    ops::systemd_action(state.sessions.clone(), &session_id, &unit, &action, use_sudo).await
+}
+
+#[tauri::command]
+async fn ops_fetch_journal(
+    state: State<'_, AppState>,
+    session_id: String,
+    unit: String,
+    lines: u32,
+    use_sudo: bool,
+) -> Result<String, String> {
+    ops::fetch_journal(state.sessions.clone(), &session_id, &unit, lines, use_sudo).await
+}
+
+#[tauri::command]
+async fn ops_security_posture(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<SecurityPosture, String> {
+    ops::fetch_security_posture(state.sessions.clone(), &session_id).await
+}
+
+#[tauri::command]
+async fn docker_list(
+    state: State<'_, AppState>,
+    session_id: String,
+    use_sudo: bool,
+) -> Result<ContainerListResult, String> {
+    ops::list_containers(state.sessions.clone(), &session_id, use_sudo).await
+}
+
+#[tauri::command]
+async fn docker_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    runtime: String,
+    container_id: String,
+    action: String,
+    use_sudo: bool,
+) -> Result<(), String> {
+    ops::container_action(state.sessions.clone(), &session_id, &runtime, &container_id, &action, use_sudo).await
+}
+
+#[tauri::command]
+async fn docker_logs(
+    state: State<'_, AppState>,
+    session_id: String,
+    runtime: String,
+    container_id: String,
+    tail: u32,
+    use_sudo: bool,
+) -> Result<String, String> {
+    ops::container_logs(state.sessions.clone(), &session_id, &runtime, &container_id, tail, use_sudo).await
+}
+
+#[tauri::command]
+async fn docker_inspect(
+    state: State<'_, AppState>,
+    session_id: String,
+    runtime: String,
+    container_id: String,
+    use_sudo: bool,
+) -> Result<String, String> {
+    ops::container_inspect(state.sessions.clone(), &session_id, &runtime, &container_id, use_sudo).await
+}
+
+#[tauri::command]
+async fn docker_images_volumes(
+    state: State<'_, AppState>,
+    session_id: String,
+    runtime: String,
+    use_sudo: bool,
+) -> Result<(String, String), String> {
+    ops::list_images_and_volumes(state.sessions.clone(), &session_id, &runtime, use_sudo).await
+}
+
+#[tauri::command]
+async fn docker_prune_images(
+    state: State<'_, AppState>,
+    session_id: String,
+    runtime: String,
+    use_sudo: bool,
+) -> Result<String, String> {
+    ops::prune_images(state.sessions.clone(), &session_id, &runtime, use_sudo).await
+}
+
+#[tauri::command]
+async fn docker_compose_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    project: String,
+    action: String,
+    use_sudo: bool,
+) -> Result<String, String> {
+    ops::compose_action(state.sessions.clone(), &session_id, &project, &action, use_sudo).await
+}
+
+#[tauri::command]
+async fn ops_power_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    action: String,
+    use_sudo: bool,
+) -> Result<String, String> {
+    ops::power_action(state.sessions.clone(), &session_id, &action, use_sudo).await
+}
+
+#[tauri::command]
+async fn ops_xrdp_status(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    ops::xrdp_status(state.sessions.clone(), &session_id).await
+}
+
+#[tauri::command]
+async fn ops_exec_raw(
+    state: State<'_, AppState>,
+    session_id: String,
+    command: String,
+) -> Result<String, String> {
+    state.sessions.exec_command(&session_id, &command, 60).await
+}
+
 pub fn run() {
     let store = Arc::new(AppStore::load().expect("failed to initialize EasySSH local store"));
     let sessions = Arc::new(SessionManager::default());
+    let monitor = Arc::new(MonitorState::default());
     tauri::Builder::default()
-        .manage(AppState { store, sessions })
+        .manage(AppState {
+            store,
+            sessions,
+            monitor,
+        })
         .invoke_handler(tauri::generate_handler![
             list_profiles,
             save_profile,
@@ -320,6 +498,23 @@ pub fn run() {
             sftp_chmod,
             sftp_upload_bytes,
             sftp_download_bytes,
+            monitor_snapshot,
+            ops_list_processes,
+            ops_kill_process,
+            ops_list_systemd,
+            ops_systemd_action,
+            ops_fetch_journal,
+            ops_security_posture,
+            docker_list,
+            docker_action,
+            docker_logs,
+            docker_inspect,
+            docker_images_volumes,
+            docker_prune_images,
+            docker_compose_action,
+            ops_power_action,
+            ops_xrdp_status,
+            ops_exec_raw,
         ])
         .run(tauri::generate_context!())
         .expect("error while running EasySSH desktop application");

@@ -6,13 +6,18 @@ import {
 import type {
   AppPreferences,
   ConnectionProfile,
+  ContainerListResult,
   DiagnosticsResult,
   KnownHostEntry,
+  MonitorSnapshot,
   OpenSessionResult,
+  ProcessInfo,
   ProfileDraft,
+  SecurityPosture,
   SftpListResult,
   StoredKeyBlob,
   StoredKeySummary,
+  SystemdUnit,
   TestConnectResult,
   ThemeMode,
 } from './types';
@@ -52,6 +57,23 @@ export interface EasySshTransport {
   sftpChmod(sessionId: string, path: string, octalMode: string): Promise<void>;
   sftpUploadBytes(sessionId: string, remotePath: string, bytesB64: string): Promise<number>;
   sftpDownloadBytes(sessionId: string, remotePath: string): Promise<string>;
+  monitorSnapshot(sessionId: string): Promise<MonitorSnapshot>;
+  opsListProcesses(sessionId: string): Promise<ProcessInfo[]>;
+  opsKillProcess(sessionId: string, pid: number, signal: 'SIGTERM' | 'SIGKILL', useSudo: boolean): Promise<void>;
+  opsListSystemd(sessionId: string): Promise<SystemdUnit[]>;
+  opsSystemdAction(sessionId: string, unit: string, action: 'start' | 'stop' | 'restart', useSudo: boolean): Promise<void>;
+  opsFetchJournal(sessionId: string, unit: string, lines: number, useSudo: boolean): Promise<string>;
+  opsSecurityPosture(sessionId: string): Promise<SecurityPosture>;
+  dockerList(sessionId: string, useSudo: boolean): Promise<ContainerListResult>;
+  dockerAction(sessionId: string, runtime: string, containerId: string, action: 'start' | 'stop' | 'restart' | 'pause' | 'unpause' | 'rm', useSudo: boolean): Promise<void>;
+  dockerLogs(sessionId: string, runtime: string, containerId: string, tail: number, useSudo: boolean): Promise<string>;
+  dockerInspect(sessionId: string, runtime: string, containerId: string, useSudo: boolean): Promise<string>;
+  dockerImagesVolumes(sessionId: string, runtime: string, useSudo: boolean): Promise<[string, string]>;
+  dockerPruneImages(sessionId: string, runtime: string, useSudo: boolean): Promise<string>;
+  dockerComposeAction(sessionId: string, project: string, action: 'up' | 'restart' | 'down', useSudo: boolean): Promise<string>;
+  opsPowerAction(sessionId: string, action: 'reboot' | 'shutdown', useSudo: boolean): Promise<string>;
+  opsXrdpStatus(sessionId: string): Promise<string>;
+  opsExecRaw(sessionId: string, command: string): Promise<string>;
 }
 
 interface TauriInternals {
@@ -123,6 +145,23 @@ function createTauriTransport(): EasySshTransport {
     sftpChmod: (sessionId, path, octalMode) => invoke('sftp_chmod', { sessionId, path, octalMode }),
     sftpUploadBytes: (sessionId, remotePath, bytesB64) => invoke('sftp_upload_bytes', { sessionId, remotePath, bytesB64 }),
     sftpDownloadBytes: (sessionId, remotePath) => invoke('sftp_download_bytes', { sessionId, remotePath }),
+    monitorSnapshot: (sessionId) => invoke('monitor_snapshot', { sessionId }),
+    opsListProcesses: (sessionId) => invoke('ops_list_processes', { sessionId }),
+    opsKillProcess: (sessionId, pid, signal, useSudo) => invoke('ops_kill_process', { sessionId, pid, signal, useSudo }),
+    opsListSystemd: (sessionId) => invoke('ops_list_systemd', { sessionId }),
+    opsSystemdAction: (sessionId, unit, action, useSudo) => invoke('ops_systemd_action', { sessionId, unit, action, useSudo }),
+    opsFetchJournal: (sessionId, unit, lines, useSudo) => invoke('ops_fetch_journal', { sessionId, unit, lines, useSudo }),
+    opsSecurityPosture: (sessionId) => invoke('ops_security_posture', { sessionId }),
+    dockerList: (sessionId, useSudo) => invoke('docker_list', { sessionId, useSudo }),
+    dockerAction: (sessionId, runtime, containerId, action, useSudo) => invoke('docker_action', { sessionId, runtime, containerId, action, useSudo }),
+    dockerLogs: (sessionId, runtime, containerId, tail, useSudo) => invoke('docker_logs', { sessionId, runtime, containerId, tail, useSudo }),
+    dockerInspect: (sessionId, runtime, containerId, useSudo) => invoke('docker_inspect', { sessionId, runtime, containerId, useSudo }),
+    dockerImagesVolumes: (sessionId, runtime, useSudo) => invoke('docker_images_volumes', { sessionId, runtime, useSudo }),
+    dockerPruneImages: (sessionId, runtime, useSudo) => invoke('docker_prune_images', { sessionId, runtime, useSudo }),
+    dockerComposeAction: (sessionId, project, action, useSudo) => invoke('docker_compose_action', { sessionId, project, action, useSudo }),
+    opsPowerAction: (sessionId, action, useSudo) => invoke('ops_power_action', { sessionId, action, useSudo }),
+    opsXrdpStatus: (sessionId) => invoke('ops_xrdp_status', { sessionId }),
+    opsExecRaw: (sessionId, command) => invoke('ops_exec_raw', { sessionId, command }),
   };
 }
 
@@ -389,6 +428,57 @@ function createWebTransport(): EasySshTransport {
     },
     async sftpDownloadBytes() {
       throw new Error('SFTP relay goes live in Phase 7.');
+    },
+    async monitorSnapshot() {
+      throw new Error('Monitoring relay goes live in Phase 7.');
+    },
+    async opsListProcesses() {
+      throw new Error('Ops relay goes live in Phase 7.');
+    },
+    async opsKillProcess() {
+      throw new Error('Ops relay goes live in Phase 7.');
+    },
+    async opsListSystemd() {
+      throw new Error('Ops relay goes live in Phase 7.');
+    },
+    async opsSystemdAction() {
+      throw new Error('Ops relay goes live in Phase 7.');
+    },
+    async opsFetchJournal() {
+      throw new Error('Ops relay goes live in Phase 7.');
+    },
+    async opsSecurityPosture() {
+      throw new Error('Ops relay goes live in Phase 7.');
+    },
+    async dockerList() {
+      throw new Error('Docker relay goes live in Phase 7.');
+    },
+    async dockerAction() {
+      throw new Error('Docker relay goes live in Phase 7.');
+    },
+    async dockerLogs() {
+      throw new Error('Docker relay goes live in Phase 7.');
+    },
+    async dockerInspect() {
+      throw new Error('Docker relay goes live in Phase 7.');
+    },
+    async dockerImagesVolumes() {
+      throw new Error('Docker relay goes live in Phase 7.');
+    },
+    async dockerPruneImages() {
+      throw new Error('Docker relay goes live in Phase 7.');
+    },
+    async dockerComposeAction() {
+      throw new Error('Docker relay goes live in Phase 7.');
+    },
+    async opsPowerAction() {
+      throw new Error('Power relay goes live in Phase 7.');
+    },
+    async opsXrdpStatus() {
+      throw new Error('XRDP relay goes live in Phase 7.');
+    },
+    async opsExecRaw() {
+      throw new Error('Exec relay goes live in Phase 7.');
     },
   };
 }

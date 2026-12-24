@@ -139,6 +139,133 @@ export interface SftpListResult {
   entries: RemoteFileEntry[];
 }
 
+export interface CpuSnapshot {
+  totalPercent: number;
+  perCorePercent: number[];
+  load1m: number;
+  load5m: number;
+  load15m: number;
+}
+
+export interface MemorySnapshot {
+  totalBytes: number;
+  usedBytes: number;
+  cachedBytes: number;
+  buffersBytes: number;
+  availableBytes: number;
+  swapTotalBytes: number;
+  swapUsedBytes: number;
+}
+
+export interface DiskMount {
+  filesystem: string;
+  mountPoint: string;
+  totalBytes: number;
+  usedBytes: number;
+  availBytes: number;
+  percent: number;
+}
+
+export interface NetInterfaceStat {
+  name: string;
+  rxBytes: number;
+  txBytes: number;
+  rxBytesPerSec: number;
+  txBytesPerSec: number;
+}
+
+export interface ListeningPort {
+  proto: string;
+  localAddr: string;
+  port: number;
+  process: string;
+}
+
+export interface GpuStat {
+  name: string;
+  utilizationPercent: number;
+  vramUsedMb: number;
+  vramTotalMb: number;
+  tempC: number;
+  powerWatts: number;
+}
+
+export interface MonitorSnapshot {
+  osName: string;
+  kernel: string;
+  uptime: string;
+  users: number;
+  cpu: CpuSnapshot;
+  memory: MemorySnapshot;
+  disks: DiskMount[];
+  net: NetInterfaceStat[];
+  listeningPorts: ListeningPort[];
+  gpus: GpuStat[];
+}
+
+export interface ProcessInfo {
+  pid: number;
+  user: string;
+  cpuPercent: number;
+  memPercent: number;
+  command: string;
+}
+
+export interface SystemdUnit {
+  unit: string;
+  loadState: string;
+  activeState: string;
+  subState: string;
+  description: string;
+}
+
+export interface SecurityPosture {
+  permitRootLogin: string;
+  passwordAuthentication: string;
+  ufwStatus: string;
+  fail2banStatus: string;
+  pendingUpdates: number;
+  recentFailedLogins: number;
+}
+
+export interface ContainerInfo {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  ports: string;
+  composeProject?: string | null;
+  cpuPercent?: string | null;
+  memUsage?: string | null;
+}
+
+export interface ContainerListResult {
+  runtime: string;
+  containers: ContainerInfo[];
+  error?: string | null;
+}
+
+export interface TunnelConfig {
+  id: string;
+  profileId: string;
+  name: string;
+  kind: TunnelKind;
+  bindHost: string;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+  autoStart: boolean;
+  active?: boolean;
+}
+
+export interface Snippet {
+  id: string;
+  title: string;
+  group: string;
+  command: string;
+}
+
 export type NavSection =
   | 'hosts'
   | 'terminal'
