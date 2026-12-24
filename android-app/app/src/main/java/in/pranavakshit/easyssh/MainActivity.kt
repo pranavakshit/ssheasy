@@ -3,6 +3,7 @@ package `in`.pranavakshit.easyssh
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +23,7 @@ import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.*
@@ -34,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.*
 import `in`.pranavakshit.easyssh.data.ConnectionProfile
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.screens.AccountScreen
 import `in`.pranavakshit.easyssh.ui.screens.ContainersScreen
 import `in`.pranavakshit.easyssh.ui.screens.ExplorerScreen
 import `in`.pranavakshit.easyssh.ui.screens.KeysScreen
@@ -63,6 +66,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             val prefs by viewModel.preferences.collectAsState()
+            LaunchedEffect(prefs.flagSecureEnabled) {
+                if (prefs.flagSecureEnabled) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
             EasySSHTheme(themeMode = prefs.themeMode) {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     AppNavigation(viewModel, onPickKey = { callback ->
@@ -160,10 +170,16 @@ private fun HomeScaffold(
                     onClick = { tab = 1 },
                 )
                 NavigationBarItem(
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                    label = { Text("Settings") },
+                    icon = { Icon(Icons.Default.Person, contentDescription = "Account") },
+                    label = { Text("Account") },
                     selected = tab == 2,
                     onClick = { tab = 2 },
+                )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings") },
+                    selected = tab == 3,
+                    onClick = { tab = 3 },
                 )
             }
         },
@@ -172,6 +188,7 @@ private fun HomeScaffold(
             when (tab) {
                 0 -> ProfilesScreen(viewModel, onAddProfile, onEditProfile, onConnect)
                 1 -> KeysScreen(viewModel)
+                2 -> AccountScreen(viewModel)
                 else -> SettingsScreen(viewModel)
             }
         }

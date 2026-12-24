@@ -1,0 +1,37 @@
+[package]
+name = "easyssh-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified EasySSH backend: Web UI host, zero-logging /ws/ssh relay, dual-mode E2EE sync API, optional TOTP 2FA, GDPR hard-delete/export, and legal pages."
+
+[dependencies]
+easyssh-core = { path = "../easyssh-core" }
+axum = { version = "0.7", features = ["ws", "macros"] }
+tokio.workspace = true
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "trace", "set-header"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+base64.workspace = true
+data-encoding.workspace = true
+sha1 = "0.10"
+sha2.workspace = true
+hmac.workspace = true
+aes-gcm.workspace = true
+argon2.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+russh = "0.49"
+russh-keys = "0.49"
+russh-sftp = "2.1"
+async-trait = "0.1"
+futures-util = "0.3"
+http = "1"
+anyhow.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

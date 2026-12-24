@@ -1,0 +1,38 @@
+services:
+  easyssh-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: easyssh-server
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    ports:
+      - "127.0.0.1:8088:8088"
+    env_file:
+      - /opt/easyssh/.env
+    environment:
+      EASYSSH_BIND: "0.0.0.0:8088"
+      EASYSSH_DATA_DIR: "/app/data"
+      EASYSSH_STATIC_DIR: "/app/static"
+      EASYSSH_ORIGIN: "https://easyssh.pranavakshit.in"
+      RECOVERY_KMS_KEY_FILE: "/run/secrets/recovery_kms_key"
+      COOKIE_SECURE: "1"
+    volumes:
+      - /opt/easyssh/data:/app/data
+    secrets:
+      - recovery_kms_key
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  recovery_kms_key:
+    file: /opt/easyssh/secrets/recovery_kms_key

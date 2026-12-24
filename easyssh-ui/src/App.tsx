@@ -26,6 +26,7 @@ import type {
   ThemeMode,
 } from './platform/types';
 import { HostsView } from './views/HostsView';
+import { AccountView } from './views/AccountView';
 import { ContainersView } from './views/ContainersView';
 import { KeysView } from './views/KeysView';
 import { MonitorView } from './views/MonitorView';
@@ -52,13 +53,7 @@ interface Toast {
   kind: 'info' | 'success' | 'error';
 }
 
-const PHASE_COPY: Partial<Record<NavSection, { title: string; phase: string; desc: string }>> = {
-  account: {
-    title: 'Account & Encrypted Sync',
-    phase: 'Phase 7',
-    desc: 'Dual-mode encrypted backups (Easy Recovery ↔ Zero-Knowledge), optional TOTP 2FA, device management, export, and hard delete.',
-  },
-};
+const PHASE_COPY: Partial<Record<NavSection, { title: string; phase: string; desc: string }>> = {};
 
 export function App() {
   const transport = getTransport();
@@ -349,6 +344,9 @@ export function App() {
         )}
         {section === 'keys' && (
           <KeysView keys={keys} profiles={profiles} onRefresh={refresh} onToast={pushToast} />
+        )}
+        {section === 'account' && (
+          <AccountView prefs={prefs} onToast={pushToast} />
         )}
         {section === 'settings' && (
           <SettingsView
