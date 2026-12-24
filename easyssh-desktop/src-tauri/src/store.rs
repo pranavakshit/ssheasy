@@ -4,7 +4,12 @@ use easyssh_core::known_hosts::KnownHostsStore;
 use easyssh_core::models::{AppPreferences, ConnectionProfile, KnownHostEntry, StoredKeyBlob};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+use base64::{engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD}, Engine};
+use easyssh_core::crypto::{
+    decrypt_aead, derive_master_keys, encrypt_aead, export_encrypted_backup, generate_dek,
+    generate_salt, import_encrypted_backup, BackupFileEnvelope, CipherBlob, KdfParams,
+};
+use zeroize::Zeroize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -453,6 +458,203 @@ impl AppStore {
         guard.state.preferences = prefs.clone();
         self.save_locked(&guard)?;
         Ok(prefs)
+    }
+
+    pub fn export_decrypted_vault_json(&self) -> Result<String, String> {
+        let guard = self.inner.lock().unwrap();
+        let mut secrets_map: HashMap<String, serde_json::Value> = HashMap::new();
+        for (id, sec) in &guard.state.secrets {
+            let pwd = sec.password_dpapi.as_deref().and_then(|b| dpapi::unprotect_secret(b).ok()).map(|z| z.to_string());
+            let pass = sec.passphrase_dpapi.as_deref().and_then(|b| dpapi::unprotect_secret(b).ok()).map(|z| z.to_string());
+            secrets_map.insert(id.clone(), serde_json::json!({ "password": pwd, "passphrase": pass }));
+        }
+        let mut keys_out: Vec<serde_json::Value> = Vec::new();
+        for k in &guard.state.keys {
+            let pem = dpapi::unprotect_secret(&k.private_pem_dpapi).map(|z| z.to_string()).unwrap_or_default();
+            let pass = k.passphrase_dpapi.as_deref().and_then(|b| dpapi::unprotect_secret(b).ok()).map(|z| z.to_string());
+            keys_out.push(serde_json::json!({
+                "id": k.id,
+                "name": k.name,
+                "keyType": k.key_type,
+                "privatePem": pem,
+                "publicKey": k.public_key,
+                "passphrase": pass,
+                "fingerprint": fingerprint_openssh_pub(&k.public_key),
+                "warning": k.warning,
+                "updatedAt": k.updated_at,
+                "deleted": false,
+            }));
+        }
+        serde_json::to_string(&serde_json::json!({
+            "schemaVersion": 1,
+            "exportedAt": Utc::now().to_rfc3339(),
+            "profiles": guard.state.profiles,
+            "secrets": secrets_map,
+            "keys": keys_out,
+            "knownHosts": guard.state.known_hosts,
+            "preferences": guard.state.preferences,
+        }))
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn merge_decrypted_vault_json(&self, raw_json: &str) -> Result<usize, String> {
+        let v: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| format!("Invalid vault payload: {e}"))?;
+        let mut guard = self.inner.lock().unwrap();
+        let mut count = 0usize;
+
+        if let Some(arr) = v.get("profiles").and_then(|x| x.as_array()) {
+            for item in arr {
+                let Ok(p) = serde_json::from_value::<ConnectionProfile>(item.clone()) else { continue };
+                if let Some(pos) = guard.state.profiles.iter().position(|e| e.id == p.id) {
+                    if p.updated_at >= guard.state.profiles[pos].updated_at {
+                        guard.state.profiles[pos] = p;
+                        count += 1;
+                    }
+                } else {
+                    guard.state.profiles.push(p);
+                    count += 1;
+                }
+            }
+        }
+        if let Some(obj) = v.get("secrets").and_then(|x| x.as_object()) {
+            for (id, sec) in obj {
+                let entry = guard.state.secrets.entry(id.clone()).or_default();
+                if let Some(pwd) = sec.get("password").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    entry.password_dpapi = Some(dpapi::protect_secret(pwd)?);
+                }
+                if let Some(pass) = sec.get("passphrase").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    entry.passphrase_dpapi = Some(dpapi::protect_secret(pass)?);
+                }
+            }
+        }
+        if let Some(arr) = v.get("keys").and_then(|x| x.as_array()) {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(|x| x.as_str()) else { continue };
+                let pem = item.get("privatePem").and_then(|x| x.as_str()).unwrap_or("");
+                if pem.is_empty() { continue; }
+                let pass = item.get("passphrase").and_then(|x| x.as_str()).filter(|s| !s.is_empty());
+                let upd = item.get("updatedAt").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let rec = ProtectedKeyRecord {
+                    id: id.to_string(),
+                    name: item.get("name").and_then(|x| x.as_str()).unwrap_or("Imported Key").to_string(),
+                    key_type: item.get("keyType").and_then(|x| x.as_str()).unwrap_or("ssh-ed25519").to_string(),
+                    private_pem_dpapi: dpapi::protect_secret(pem)?,
+                    public_key: item.get("publicKey").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    passphrase_dpapi: match pass {
+                        Some(s) => Some(dpapi::protect_secret(s)?),
+                        None => None,
+                    },
+                    warning: item.get("warning").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    updated_at: upd.clone(),
+                };
+                if let Some(pos) = guard.state.keys.iter().position(|e| e.id == id) {
+                    if upd >= guard.state.keys[pos].updated_at {
+                        guard.state.keys[pos] = rec;
+                        count += 1;
+                    }
+                } else {
+                    guard.state.keys.push(rec);
+                    count += 1;
+                }
+            }
+        }
+        if let Some(arr) = v.get("knownHosts").and_then(|x| x.as_array()) {
+            for item in arr {
+                let Ok(kh) = serde_json::from_value::<KnownHostEntry>(item.clone()) else { continue };
+                if let Some(pos) = guard.state.known_hosts.iter().position(|e| e.host_key_id == kh.host_key_id) {
+                    if kh.last_seen >= guard.state.known_hosts[pos].last_seen {
+                        guard.state.known_hosts[pos] = kh;
+                    }
+                } else {
+                    guard.state.known_hosts.push(kh);
+                }
+            }
+        }
+        self.save_locked(&guard)?;
+        Ok(count)
+    }
+
+    pub fn export_backup_envelope_json(&self, password: &str) -> Result<String, String> {
+        let mut pt = self.export_decrypted_vault_json()?;
+        let env = export_encrypted_backup(pt.as_bytes(), password).map_err(|e| e.to_string())?;
+        pt.zeroize();
+        serde_json::to_string_pretty(&env).map_err(|e| e.to_string())
+    }
+
+    pub fn import_backup_envelope_json(&self, envelope_json: &str, password: &str) -> Result<usize, String> {
+        let env: BackupFileEnvelope = serde_json::from_str(envelope_json)
+            .map_err(|_| "Not a valid EasySSH (.easyssh) backup file.".to_string())?;
+        let pt = import_encrypted_backup(&env, password).map_err(|e| e.to_string())?;
+        let s = std::str::from_utf8(&pt).map_err(|_| "Corrupt UTF-8 inside backup".to_string())?;
+        self.merge_decrypted_vault_json(s)
+    }
+
+    pub fn prepare_cloud_push_json(
+        &self,
+        email: &str,
+        password: &str,
+        expected_version: i64,
+        recovery_mode: &str,
+    ) -> Result<serde_json::Value, String> {
+        let mut pt = self.export_decrypted_vault_json()?;
+        let params = KdfParams::default();
+        let salt = generate_salt();
+        let derived = derive_master_keys(email, password, &salt, &params).map_err(|e| e.to_string())?;
+        let dek = generate_dek();
+        let aad_str = format!("{}:v{}:s1", email.trim().to_ascii_lowercase(), expected_version + 1);
+        let wrapped = encrypt_aead(&derived.kek, &*dek, aad_str.as_bytes()).map_err(|e| e.to_string())?;
+        let enc_vault = encrypt_aead(&dek, pt.as_bytes(), aad_str.as_bytes()).map_err(|e| e.to_string())?;
+        pt.zeroize();
+        let meta = serde_json::json!({
+            "kdfParams": params,
+            "wrappedDek": wrapped,
+            "aad": aad_str,
+        });
+        let easy_dek = if recovery_mode == "easy_recovery" {
+            Some(B64.encode(&*dek))
+        } else {
+            None
+        };
+        Ok(serde_json::json!({
+            "expectedVersion": expected_version,
+            "ciphertextB64": enc_vault.ciphertext_b64,
+            "nonceB64": enc_vault.nonce_b64,
+            "kdfSaltB64": B64.encode(salt),
+            "clientWrappedDekB64": B64.encode(meta.to_string().as_bytes()),
+            "dekForEasyRecoveryB64": easy_dek,
+        }))
+    }
+
+    pub fn apply_cloud_pull_json(
+        &self,
+        ciphertext_b64: &str,
+        nonce_b64: &str,
+        kdf_salt_b64: &str,
+        client_wrapped_dek_b64: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<usize, String> {
+        let salt = B64.decode(kdf_salt_b64).map_err(|_| "Invalid vault salt".to_string())?;
+        let meta_raw = B64.decode(client_wrapped_dek_b64).map_err(|_| "Invalid vault metadata".to_string())?;
+        let meta: serde_json::Value = serde_json::from_slice(&meta_raw).map_err(|_| "Corrupt vault metadata".to_string())?;
+        let params: KdfParams = serde_json::from_value(meta["kdfParams"].clone()).map_err(|_| "Invalid KDF params".to_string())?;
+        let wrapped: CipherBlob = serde_json::from_value(meta["wrappedDek"].clone()).map_err(|_| "Invalid wrapped DEK".to_string())?;
+        let aad = meta["aad"].as_str().ok_or_else(|| "Missing vault AAD".to_string())?;
+        let derived = derive_master_keys(email, password, &salt, &params).map_err(|e| e.to_string())?;
+        let dek_pt = decrypt_aead(&derived.kek, &wrapped, aad.as_bytes()).map_err(|e| e.to_string())?;
+        if dek_pt.len() != 32 {
+            return Err("Invalid unwrapped DEK length".to_string());
+        }
+        let mut dek = [0u8; 32];
+        dek.copy_from_slice(&dek_pt);
+        let blob = CipherBlob {
+            nonce_b64: nonce_b64.to_string(),
+            ciphertext_b64: ciphertext_b64.to_string(),
+        };
+        let pt = decrypt_aead(&dek, &blob, aad.as_bytes()).map_err(|e| e.to_string())?;
+        dek.zeroize();
+        let s = std::str::from_utf8(&pt).map_err(|_| "Corrupt UTF-8 inside cloud vault".to_string())?;
+        self.merge_decrypted_vault_json(s)
     }
 }
 

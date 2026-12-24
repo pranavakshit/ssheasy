@@ -515,6 +515,71 @@ fn launch_mstsc(local_port: u16) -> Result<(), String> {
     tunnels::launch_mstsc(local_port)
 }
 
+#[tauri::command]
+fn vault_generate_recovery_key() -> String {
+    easyssh_core::crypto::generate_recovery_key().to_string()
+}
+
+#[tauri::command]
+fn vault_export_backup_file(state: State<'_, AppState>, password: String) -> Result<String, String> {
+    if password.len() < 8 {
+        return Err("Backup passphrase must be at least 8 characters.".to_string());
+    }
+    let path = rfd::FileDialog::new()
+        .set_title("Save Encrypted EasySSH Backup")
+        .set_file_name("easyssh-backup.easyssh")
+        .add_filter("EasySSH Encrypted Backup", &["easyssh", "json"])
+        .save_file()
+        .ok_or_else(|| "Export cancelled.".to_string())?;
+    let json = state.store.export_backup_envelope_json(&password)?;
+    std::fs::write(&path, json).map_err(|e| format!("Failed writing backup: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn vault_import_backup_file(state: State<'_, AppState>, password: String) -> Result<usize, String> {
+    let path = rfd::FileDialog::new()
+        .set_title("Import Encrypted EasySSH Backup")
+        .add_filter("EasySSH Encrypted Backup", &["easyssh", "json"])
+        .pick_file()
+        .ok_or_else(|| "Import cancelled.".to_string())?;
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("Failed reading backup: {e}"))?;
+    state.store.import_backup_envelope_json(&raw, &password)
+}
+
+#[tauri::command]
+fn vault_prepare_cloud_push(
+    state: State<'_, AppState>,
+    email: String,
+    password: String,
+    expected_version: i64,
+    recovery_mode: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .store
+        .prepare_cloud_push_json(&email, &password, expected_version, &recovery_mode)
+}
+
+#[tauri::command]
+fn vault_apply_cloud_pull(
+    state: State<'_, AppState>,
+    ciphertext_b64: String,
+    nonce_b64: String,
+    kdf_salt_b64: String,
+    client_wrapped_dek_b64: String,
+    email: String,
+    password: String,
+) -> Result<usize, String> {
+    state.store.apply_cloud_pull_json(
+        &ciphertext_b64,
+        &nonce_b64,
+        &kdf_salt_b64,
+        &client_wrapped_dek_b64,
+        &email,
+        &password,
+    )
+}
+
 pub fn run() {
     let store = Arc::new(AppStore::load().expect("failed to initialize EasySSH local store"));
     let sessions = Arc::new(SessionManager::default());
@@ -583,6 +648,11 @@ pub fn run() {
             stop_local_tunnel,
             list_active_tunnels,
             launch_mstsc,
+            vault_generate_recovery_key,
+            vault_export_backup_file,
+            vault_import_backup_file,
+            vault_prepare_cloud_push,
+            vault_apply_cloud_pull,
         ])
         .run(tauri::generate_context!())
         .expect("error while running EasySSH desktop application");

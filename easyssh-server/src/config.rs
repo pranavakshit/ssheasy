@@ -5,16 +5,27 @@ use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
+pub struct SmtpConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub pass: Zeroizing<String>,
+    pub from: String,
+}
+
+#[derive(Clone)]
 pub struct AppConfig {
     pub bind_addr: String,
     pub data_dir: PathBuf,
     pub static_dir: PathBuf,
     pub allowed_origin: String,
+    pub public_base_url: String,
     pub allow_dev_origin: bool,
     pub cookie_secure: bool,
     pub jwt_secret: Zeroizing<Vec<u8>>,
     pub recovery_kms_key: Zeroizing<[u8; 32]>,
     pub totp_enc_key: Zeroizing<[u8; 32]>,
+    pub smtp: Option<SmtpConfig>,
 }
 
 fn decode_32_key(raw: &str, name: &str) -> [u8; 32] {
@@ -49,8 +60,35 @@ impl AppConfig {
         let static_dir = PathBuf::from(std::env::var("EASYSSH_STATIC_DIR").unwrap_or_else(|_| "./static".into()));
         let allowed_origin = std::env::var("EASYSSH_ORIGIN")
             .unwrap_or_else(|_| "https://easyssh.pranavakshit.in".into());
+        let public_base_url = std::env::var("PUBLIC_BASE_URL")
+            .unwrap_or_else(|_| allowed_origin.clone());
         let allow_dev_origin = std::env::var("ALLOW_DEV_ORIGIN").ok().as_deref() == Some("1");
         let cookie_secure = std::env::var("COOKIE_SECURE").ok().as_deref() != Some("0");
+
+        let smtp = match (
+            std::env::var("SMTP_HOST").ok().filter(|s| !s.trim().is_empty()),
+            std::env::var("SMTP_USER").ok().filter(|s| !s.trim().is_empty()),
+            std::env::var("SMTP_PASS").ok().filter(|s| !s.is_empty()),
+        ) {
+            (Some(host), Some(user), Some(pass)) => {
+                let port = std::env::var("SMTP_PORT")
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(587);
+                let from = std::env::var("SMTP_FROM")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| user.clone());
+                Some(SmtpConfig {
+                    host,
+                    port,
+                    user,
+                    pass: Zeroizing::new(pass),
+                    from,
+                })
+            }
+            _ => None,
+        };
 
         let jwt_secret = match std::env::var("JWT_SECRET") {
             Ok(s) if s.trim().len() >= 32 => Zeroizing::new(s.trim().as_bytes().to_vec()),
@@ -83,11 +121,13 @@ impl AppConfig {
             data_dir,
             static_dir,
             allowed_origin,
+            public_base_url,
             allow_dev_origin,
             cookie_secure,
             jwt_secret,
             recovery_kms_key,
             totp_enc_key,
+            smtp,
         }
     }
 

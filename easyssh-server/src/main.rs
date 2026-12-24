@@ -15,6 +15,14 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use config::AppConfig;
+use easyssh_core::shell::{validate_host, validate_port, validate_public_relay_ip};
+use lettre::{
+    message::header::ContentType, transport::smtp::authentication::Credentials, AsyncSmtpTransport,
+    AsyncTransport, Message as MailMessage, Tokio1Executor,
+};
+use std::time::Instant;
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
 use crypto::{
     aead_decrypt, aead_encrypt, generate_backup_codes, generate_totp_secret_b32, hash_password,
     random_token_b64, sha256_hex, sign_jwt, verify_jwt, verify_password, verify_totp_code,
@@ -374,6 +382,63 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     resp
 }
 
+#[derive(Deserialize)]
+struct DiagnoseReq {
+    host: String,
+    port: u16,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnoseResp {
+    host: String,
+    port: u16,
+    tcp_reachable: bool,
+    latency_ms: Option<u64>,
+    ssh_banner: Option<String>,
+    error: Option<String>,
+}
+
+async fn send_reset_email(smtp: config::SmtpConfig, to_email: String, reset_url: String) {
+    let Ok(from_addr) = smtp.from.parse() else {
+        tracing::error!("Invalid SMTP_FROM address");
+        return;
+    };
+    let Ok(to_addr) = to_email.parse() else {
+        return;
+    };
+    let body = format!(
+        "Hello,\n\nA password reset was requested for your EasySSH account.\n\n\
+         Reset link (expires in 30 minutes):\n{reset_url}\n\n\
+         If you did not request this, you can safely ignore this email.\n\n— EasySSH"
+    );
+    let Ok(email) = MailMessage::builder()
+        .from(from_addr)
+        .to(to_addr)
+        .subject("EasySSH Password Reset")
+        .header(ContentType::TEXT_PLAIN)
+        .body(body)
+    else {
+        return;
+    };
+    let creds = Credentials::new(smtp.user.clone(), smtp.pass.to_string());
+    let mailer_res = if smtp.port == 465 {
+        AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)
+            .map(|b| b.port(465).credentials(creds).build())
+    } else {
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp.host)
+            .map(|b| b.port(smtp.port).credentials(creds).build())
+    };
+    match mailer_res {
+        Ok(mailer) => {
+            if let Err(e) = mailer.send(email).await {
+                tracing::error!("Failed sending password reset email: {e}");
+            }
+        }
+        Err(e) => tracing::error!("SMTP transport init failed: {e}"),
+    }
+}
+
 async fn forgot_password(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -387,10 +452,16 @@ async fn forgot_password(
     if let Ok(Some(user)) = state.db.get_user_by_email(&email) {
         let tok = random_token_b64();
         let _ = state.db.create_reset_token(&user.id, &sha256_hex(&tok), 1800);
-        // Self-hosted SMTP is not configured on this VM — operators deliver out-of-band via secure admin flow or future SMTP hook.
-        tracing::info!("Password reset token issued for user_id={} (mode={})", user.id, user.recovery_mode);
+        if let Some(smtp) = state.cfg.smtp.clone() {
+            let encoded = tok.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+            let url = format!("{}/?reset={encoded}", state.cfg.public_base_url.trim_end_matches('/'));
+            tokio::spawn(send_reset_email(smtp, user.email.clone(), url));
+            tracing::info!("Password reset email queued for user_id={} (mode={})", user.id, user.recovery_mode);
+        } else {
+            tracing::warn!("Password reset token created for user_id={} but SMTP is not configured", user.id);
+        }
     }
-    Json(json!({ "ok": true, "message": "If an account exists, reset instructions have been queued." }))
+    Json(json!({ "ok": true, "message": "If an account exists, reset instructions have been sent." }))
 }
 
 async fn reset_password(
@@ -650,17 +721,83 @@ async fn ws_ssh_handler(
     Ok(ws.on_upgrade(move |socket| relay::handle_relay_socket(socket, cfg, counter)))
 }
 
+async fn relay_diagnose(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<DiagnoseReq>,
+) -> Result<Json<DiagnoseResp>, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let ip = client_ip(&headers, peer);
+    if !state.limiter.check(&format!("diag:{}:{}", claims.sub, ip), 20, 60) {
+        return Err((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "Rate limit exceeded" }))));
+    }
+    if validate_host(&req.host).is_err() || validate_port(req.port).is_err() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid host or port" }))));
+    }
+    let addrs = tokio::net::lookup_host((req.host.as_str(), req.port))
+        .await
+        .map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({ "error": "DNS resolution failed" }))))?;
+    let mut safe_target = None;
+    for a in addrs {
+        if let Ok(safe_ip) = validate_public_relay_ip(a.ip(), false) {
+            safe_target = Some(SocketAddr::new(safe_ip, req.port));
+            break;
+        }
+    }
+    let Some(target) = safe_target else {
+        return Ok(Json(DiagnoseResp {
+            host: req.host,
+            port: req.port,
+            tcp_reachable: false,
+            latency_ms: None,
+            ssh_banner: None,
+            error: Some("Target IP is blocked by relay SSRF policy.".into()),
+        }));
+    };
+    let start = Instant::now();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect(target)).await {
+        Ok(Ok(mut stream)) => {
+            let ms = start.elapsed().as_millis() as u64;
+            let mut buf = [0u8; 256];
+            let banner = tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut buf))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .filter(|&n| n > 0)
+                .map(|n| String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").trim().to_string());
+            Ok(Json(DiagnoseResp {
+                host: req.host,
+                port: req.port,
+                tcp_reachable: true,
+                latency_ms: Some(ms),
+                ssh_banner: banner,
+                error: None,
+            }))
+        }
+        _ => Ok(Json(DiagnoseResp {
+            host: req.host,
+            port: req.port,
+            tcp_reachable: false,
+            latency_ms: None,
+            ssh_banner: None,
+            error: Some("TCP connection failed or timed out.".into()),
+        })),
+    }
+}
+
 fn build_router(state: AppState) -> Router {
     let index_file = state.cfg.static_dir.join("index.html");
     let static_svc = ServeDir::new(&state.cfg.static_dir).fallback(ServeFile::new(index_file));
 
     Router::new()
-        .route("/healthz", get(|| async { Json(HealthResp { status: "ok", version: "1.0.0" }) }))
+        .route("/healthz", get(|| async { Json(HealthResp { status: "ok", version: "1.1.0" }) }))
         .route("/privacy", get(|| async { Html(legal::privacy_html()) }))
         .route("/eula", get(|| async { Html(legal::eula_html()) }))
         .route("/tnc", get(|| async { Html(legal::terms_html()) }))
         .route("/account/delete", get(|| async { Html(legal::delete_account_html()) }))
         .route("/ws/ssh", get(ws_ssh_handler))
+        .route("/v1/relay/diagnose", post(relay_diagnose))
         .route("/v1/auth/register", post(register))
         .route("/v1/auth/login", post(login))
         .route("/v1/auth/login/2fa", post(login_2fa))

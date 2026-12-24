@@ -1,0 +1,4 @@
+# Daily atomic EasySSH SQLite backup at 03:00 UTC (excludes recovery_kms_key)
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+0 3 * * * root /opt/easyssh/src/deploy/scripts/backup-sqlite.sh >> /var/log/easyssh-backup.log 2>&1

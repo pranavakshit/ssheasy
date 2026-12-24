@@ -2,20 +2,30 @@ use crate::config::AppConfig;
 use crate::crypto::verify_jwt;
 use axum::extract::ws::{Message, WebSocket};
 use async_trait::async_trait;
-use easyssh_core::shell::{validate_host, validate_port, validate_public_relay_ip, validate_username};
+use base64::{engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD}, Engine};
+use easyssh_core::models::RemoteFileEntry;
+use easyssh_core::shell::{
+    shell_quote, validate_host, validate_octal_mode, validate_port, validate_public_relay_ip,
+    validate_remote_path, validate_username,
+};
 use futures_util::{SinkExt, StreamExt};
 use russh::{client, keys::decode_secret_key, keys::key::PrivateKeyWithHashAlg, ChannelMsg};
 use russh_keys::ssh_key::Algorithm;
+use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::FileAttributes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
+
+const MAX_EDIT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SFTP_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default, Clone)]
 pub struct RelayCounter {
@@ -88,6 +98,64 @@ enum ClientFrame {
         req_id: String,
         command: String,
     },
+    SftpList {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        path: String,
+    },
+    SftpReadText {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        path: String,
+    },
+    SftpWriteText {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        path: String,
+        content: String,
+    },
+    SftpMkdir {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        path: String,
+    },
+    SftpRename {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        #[serde(rename = "oldPath")]
+        old_path: String,
+        #[serde(rename = "newPath")]
+        new_path: String,
+    },
+    SftpDelete {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        path: String,
+        #[serde(rename = "isDir")]
+        is_dir: bool,
+        recursive: bool,
+    },
+    SftpChmod {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        path: String,
+        #[serde(rename = "octalMode")]
+        octal_mode: String,
+    },
+    SftpUploadBytes {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        #[serde(rename = "remotePath")]
+        remote_path: String,
+        #[serde(rename = "bytesB64")]
+        bytes_b64: String,
+    },
+    SftpDownloadBytes {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        #[serde(rename = "remotePath")]
+        remote_path: String,
+    },
     Close,
 }
 
@@ -110,6 +178,15 @@ enum ServerFrame {
         req_id: String,
         ok: bool,
         output: String,
+    },
+    SftpResult {
+        #[serde(rename = "reqId")]
+        req_id: String,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Error {
         message: String,
@@ -373,6 +450,33 @@ pub async fn handle_relay_socket(
                                     }
                                 });
                             }
+                            Ok(ClientFrame::SftpList { req_id, path }) => {
+                                spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::List { path });
+                            }
+                            Ok(ClientFrame::SftpReadText { req_id, path }) => {
+                                spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::ReadText { path });
+                            }
+                            Ok(ClientFrame::SftpWriteText { req_id, path, content }) => {
+                                spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::WriteText { path, content });
+                            }
+                            Ok(ClientFrame::SftpMkdir { req_id, path }) => {
+                                spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::Mkdir { path });
+                            }
+                            Ok(ClientFrame::SftpRename { req_id, old_path, new_path }) => {
+                                spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::Rename { old_path, new_path });
+                            }
+                            Ok(ClientFrame::SftpDelete { req_id, path, is_dir, recursive }) => {
+                                spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::Delete { path, is_dir, recursive });
+                            }
+                            Ok(ClientFrame::SftpChmod { req_id, path, octal_mode }) => {
+                                spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::Chmod { path, octal_mode });
+                            }
+                            Ok(ClientFrame::SftpUploadBytes { req_id, remote_path, bytes_b64 }) => {
+                                spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::UploadBytes { remote_path, bytes_b64 });
+                            }
+                            Ok(ClientFrame::SftpDownloadBytes { req_id, remote_path }) => {
+                                spawn_sftp(shared_handle.clone(), out_tx.clone(), req_id, SftpOp::DownloadBytes { remote_path });
+                            }
                             Ok(ClientFrame::Close) => break,
                             _ => {}
                         }
@@ -411,5 +515,232 @@ async fn exec_isolated(
         }
     }).await;
     Ok(String::from_utf8_lossy(&out).to_string())
+}
+
+enum SftpOp {
+    List { path: String },
+    ReadText { path: String },
+    WriteText { path: String, content: String },
+    Mkdir { path: String },
+    Rename { old_path: String, new_path: String },
+    Delete { path: String, is_dir: bool, recursive: bool },
+    Chmod { path: String, octal_mode: String },
+    UploadBytes { remote_path: String, bytes_b64: String },
+    DownloadBytes { remote_path: String },
+}
+
+fn spawn_sftp(
+    handle: Arc<tokio::sync::Mutex<client::Handle<RelayTofuHandler>>>,
+    tx: mpsc::Sender<ServerFrame>,
+    req_id: String,
+    op: SftpOp,
+) {
+    tokio::spawn(async move {
+        let frame = match run_sftp_op(&handle, op).await {
+            Ok(data) => ServerFrame::SftpResult {
+                req_id,
+                ok: true,
+                data: Some(data),
+                error: None,
+            },
+            Err(err) => ServerFrame::SftpResult {
+                req_id,
+                ok: false,
+                data: None,
+                error: Some(err),
+            },
+        };
+        let _ = tx.send(frame).await;
+    });
+}
+
+async fn open_relay_sftp(
+    handle: &Arc<tokio::sync::Mutex<client::Handle<RelayTofuHandler>>>,
+) -> Result<SftpSession, String> {
+    let ch = {
+        let g = handle.lock().await;
+        g.channel_open_session().await.map_err(|e| format!("Failed opening SFTP channel: {e}"))?
+    };
+    ch.request_subsystem(true, "sftp")
+        .await
+        .map_err(|e| format!("Failed requesting sftp subsystem: {e}"))?;
+    SftpSession::new(ch.into_stream())
+        .await
+        .map_err(|e| format!("SFTP init failed: {e}"))
+}
+
+fn format_mode(perms: u32, is_dir: bool, is_link: bool) -> (String, String) {
+    let prefix = if is_link { 'l' } else if is_dir { 'd' } else { '-' };
+    let bits = [
+        (0o400, 'r'), (0o200, 'w'), (0o100, 'x'),
+        (0o040, 'r'), (0o020, 'w'), (0o010, 'x'),
+        (0o004, 'r'), (0o002, 'w'), (0o001, 'x'),
+    ];
+    let mut rwx = String::with_capacity(10);
+    rwx.push(prefix);
+    for (mask, ch) in bits {
+        rwx.push(if perms & mask != 0 { ch } else { '-' });
+    }
+    (rwx, format!("{:03o}", perms & 0o777))
+}
+
+fn join_remote(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{name}", dir.trim_end_matches('/'))
+    }
+}
+
+async fn run_sftp_op(
+    handle: &Arc<tokio::sync::Mutex<client::Handle<RelayTofuHandler>>>,
+    op: SftpOp,
+) -> Result<serde_json::Value, String> {
+    match op {
+        SftpOp::List { path } => {
+            let sftp = open_relay_sftp(handle).await?;
+            let target = if path.trim().is_empty() || path == "~" { "." } else { path.trim() };
+            let resolved = sftp.canonicalize(target).await.map_err(|e| format!("Failed resolving '{target}': {e}"))?;
+            let raw = sftp.read_dir(&resolved).await.map_err(|e| format!("Failed listing '{resolved}': {e}"))?;
+            let mut entries = Vec::new();
+            for e in raw {
+                let name = e.file_name();
+                if name == "." || name == ".." { continue; }
+                let meta = e.metadata();
+                let is_dir = meta.is_dir();
+                let is_symlink = meta.is_symlink();
+                let (permissions, octal_mode) = format_mode(meta.permissions.unwrap_or(0), is_dir, is_symlink);
+                entries.push(RemoteFileEntry {
+                    path: join_remote(&resolved, &name),
+                    name,
+                    is_dir,
+                    is_symlink,
+                    permissions,
+                    octal_mode,
+                    size: meta.size.unwrap_or(0),
+                    modified_epoch: meta.mtime.unwrap_or(0) as i64,
+                });
+            }
+            entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            let _ = sftp.close().await;
+            Ok(serde_json::json!({ "resolvedPath": resolved, "entries": entries }))
+        }
+        SftpOp::ReadText { path } => {
+            validate_remote_path(&path).map_err(|e| e.to_string())?;
+            let sftp = open_relay_sftp(handle).await?;
+            let mut f = sftp.open(&path).await.map_err(|e| format!("Failed opening '{path}': {e}"))?;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 16384];
+            loop {
+                let n = f.read(&mut chunk).await.map_err(|e| e.to_string())?;
+                if n == 0 { break; }
+                if buf.len() + n > MAX_EDIT_BYTES {
+                    return Err("File exceeds 2 MB inline editor limit — use Download instead.".into());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let _ = sftp.close().await;
+            let text = String::from_utf8(buf).map_err(|_| "Binary file cannot be opened in text editor.".to_string())?;
+            Ok(serde_json::json!(text))
+        }
+        SftpOp::WriteText { path, content } => {
+            validate_remote_path(&path).map_err(|e| e.to_string())?;
+            if content.len() > MAX_EDIT_BYTES {
+                return Err("Content exceeds 2 MB inline editor limit.".into());
+            }
+            let sftp = open_relay_sftp(handle).await?;
+            let mut f = sftp.create(&path).await.map_err(|e| format!("Failed writing '{path}': {e}"))?;
+            f.write_all(content.as_bytes()).await.map_err(|e| e.to_string())?;
+            f.flush().await.map_err(|e| e.to_string())?;
+            let _ = sftp.close().await;
+            Ok(serde_json::Value::Null)
+        }
+        SftpOp::Mkdir { path } => {
+            validate_remote_path(&path).map_err(|e| e.to_string())?;
+            let sftp = open_relay_sftp(handle).await?;
+            sftp.create_dir(&path).await.map_err(|e| format!("mkdir failed: {e}"))?;
+            let _ = sftp.close().await;
+            Ok(serde_json::Value::Null)
+        }
+        SftpOp::Rename { old_path, new_path } => {
+            validate_remote_path(&old_path).map_err(|e| e.to_string())?;
+            validate_remote_path(&new_path).map_err(|e| e.to_string())?;
+            let sftp = open_relay_sftp(handle).await?;
+            sftp.rename(&old_path, &new_path).await.map_err(|e| format!("rename failed: {e}"))?;
+            let _ = sftp.close().await;
+            Ok(serde_json::Value::Null)
+        }
+        SftpOp::Delete { path, is_dir, recursive } => {
+            validate_remote_path(&path).map_err(|e| e.to_string())?;
+            if path == "/" || path == "/home" || path == "/root" {
+                return Err("Refusing to delete critical root directory.".into());
+            }
+            if is_dir && recursive {
+                let q = shell_quote(&path).map_err(|e| e.to_string())?;
+                let _ = exec_isolated(handle, &format!("rm -rf -- {q}")).await?;
+                return Ok(serde_json::Value::Null);
+            }
+            let sftp = open_relay_sftp(handle).await?;
+            if is_dir {
+                sftp.remove_dir(&path).await.map_err(|e| format!("rmdir failed: {e}"))?;
+            } else {
+                sftp.remove_file(&path).await.map_err(|e| format!("rm failed: {e}"))?;
+            }
+            let _ = sftp.close().await;
+            Ok(serde_json::Value::Null)
+        }
+        SftpOp::Chmod { path, octal_mode } => {
+            validate_remote_path(&path).map_err(|e| e.to_string())?;
+            let mode_s = validate_octal_mode(&octal_mode).map_err(|e| e.to_string())?;
+            let mode = u32::from_str_radix(mode_s, 8).map_err(|_| "Invalid octal mode".to_string())?;
+            let sftp = open_relay_sftp(handle).await?;
+            let attrs = FileAttributes { permissions: Some(mode), ..Default::default() };
+            sftp.set_metadata(&path, attrs).await.map_err(|e| format!("chmod failed: {e}"))?;
+            let _ = sftp.close().await;
+            Ok(serde_json::Value::Null)
+        }
+        SftpOp::UploadBytes { remote_path, bytes_b64 } => {
+            validate_remote_path(&remote_path).map_err(|e| e.to_string())?;
+            let raw = B64.decode(&bytes_b64).map_err(|_| "Invalid base64 upload payload".to_string())?;
+            if raw.len() > MAX_SFTP_BYTES {
+                return Err("Web relay uploads are capped at 8 MB per file — use EasySSH Desktop or Android for larger transfers.".into());
+            }
+            let sftp = open_relay_sftp(handle).await?;
+            let mut f = sftp.create(&remote_path).await.map_err(|e| format!("Upload open failed: {e}"))?;
+            f.write_all(&raw).await.map_err(|e| e.to_string())?;
+            f.flush().await.map_err(|e| e.to_string())?;
+            let _ = sftp.close().await;
+            Ok(serde_json::json!(raw.len()))
+        }
+        SftpOp::DownloadBytes { remote_path } => {
+            validate_remote_path(&remote_path).map_err(|e| e.to_string())?;
+            let sftp = open_relay_sftp(handle).await?;
+            let mut f = sftp.open(&remote_path).await.map_err(|e| format!("Download open failed: {e}"))?;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 32768];
+            loop {
+                let n = f.read(&mut chunk).await.map_err(|e| e.to_string())?;
+                if n == 0 { break; }
+                if buf.len() + n > MAX_SFTP_BYTES {
+                    return Err("Web relay downloads are capped at 8 MB per file — use EasySSH Desktop or Android for larger transfers.".into());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let _ = sftp.close().await;
+            Ok(serde_json::json!(B64.encode(&buf)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sftp_client_frame() {
+        let raw = r#"{"type":"sftp_list","reqId":"r1","path":"/var/log"}"#;
+        let parsed: ClientFrame = serde_json::from_str(raw).unwrap();
+        assert!(matches!(parsed, ClientFrame::SftpList { req_id, path } if req_id == "r1" && path == "/var/log"));
+    }
 }
 

@@ -54,11 +54,14 @@ interface Toast {
   kind: 'info' | 'success' | 'error';
 }
 
-const PHASE_COPY: Partial<Record<NavSection, { title: string; phase: string; desc: string }>> = {};
-
 export function App() {
   const transport = getTransport();
-  const [section, setSection] = useState<NavSection>('hosts');
+  const [section, setSection] = useState<NavSection>(() => {
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('reset')) {
+      return 'account';
+    }
+    return 'hosts';
+  });
   const [profiles, setProfiles] = useState<ConnectionProfile[]>([]);
   const [keys, setKeys] = useState<StoredKeySummary[]>([]);
   const [knownHosts, setKnownHosts] = useState<KnownHostEntry[]>([]);
@@ -249,8 +252,6 @@ export function App() {
     const picked = await transport.pickDataDir();
     if (picked) await handleConfigurePortableDir(picked);
   }, [transport, handleConfigurePortableDir]);
-
-  const placeholder = PHASE_COPY[section];
 
   if (dataDirStatus && dataDirStatus.isPortable && !dataDirStatus.configured) {
     return (
@@ -448,7 +449,7 @@ export function App() {
           <KeysView keys={keys} profiles={profiles} onRefresh={refresh} onToast={pushToast} />
         )}
         {section === 'account' && (
-          <AccountView prefs={prefs} onToast={pushToast} />
+          <AccountView prefs={prefs} onToast={pushToast} onVaultRestored={refresh} />
         )}
         {section === 'settings' && (
           <SettingsView
@@ -460,15 +461,6 @@ export function App() {
             onRemoveKnownHost={handleRemoveKnownHost}
             onThemeChange={handleThemeChange}
           />
-        )}
-        {placeholder && (
-          <div className="page-scroll">
-            <div className="empty-state" style={{ marginTop: 40 }}>
-              <span className="badge badge-accent">{placeholder.phase}</span>
-              <h1 className="page-title">{placeholder.title}</h1>
-              <p style={{ maxWidth: 460, margin: 0 }}>{placeholder.desc}</p>
-            </div>
-          </div>
         )}
       </main>
 

@@ -1,3 +1,21 @@
+import { apiFetch, buildApiBase, buildWsRelayUrl, getAccessToken } from './authStore';
+import {
+  buildMonitorScript,
+  buildSecurityPostureScript,
+  buildXrdpStatusScript,
+  mergeDockerStats,
+  opsCmd,
+  parseDockerPsJson,
+  parseMonitorSnapshot,
+  parsePsAux,
+  parseSecurityPosture,
+  parseSystemctlUnits,
+  shellQuote,
+  validateContainerId,
+  validatePid,
+  validateSystemdUnit,
+  type MonitorDeltaState,
+} from './opsCommands';
 import {
   detectWeakKeyWarning,
   generateEd25519KeyPair,
@@ -9,6 +27,7 @@ import type {
   ContainerListResult,
   DataDirStatus,
   DiagnosticsResult,
+  HandshakeProgress,
   KnownHostEntry,
   MonitorSnapshot,
   OpenSessionResult,
@@ -16,12 +35,21 @@ import type {
   ProfileDraft,
   SecurityPosture,
   SftpListResult,
-  StoredKeyBlob,
   StoredKeySummary,
   SystemdUnit,
   TestConnectResult,
   ThemeMode,
 } from './types';
+import { webState, exportWebVaultPayload, mergeWebVaultPayload, type VaultPayload } from './webVaultState';
+import {
+  buildCloudVaultPush,
+  decryptCloudVaultPull,
+  exportEncryptedBackup,
+  generateRecoveryKey,
+  importEncryptedBackup,
+  type BackupFileEnvelope,
+  type CloudVaultPushBody,
+} from './vaultCrypto';
 
 export interface EasySshTransport {
   readonly isDesktop: boolean;
@@ -82,6 +110,25 @@ export interface EasySshTransport {
   stopLocalTunnel(tunnelId: string): Promise<void>;
   listActiveTunnels(): Promise<Array<{ tunnelId: string; sessionId: string; bindAddr: string; localPort: number; remoteHost: string; remotePort: number }>>;
   launchMstsc(localPort: number): Promise<void>;
+  vaultGenerateRecoveryKey(): Promise<string>;
+  vaultExportBackupFile(password: string): Promise<string>;
+  vaultImportBackupFile(password: string, envelopeJson?: string): Promise<number>;
+  vaultPrepareCloudPush(
+    email: string,
+    password: string,
+    expectedVersion: number,
+    recoveryMode: 'easy_recovery' | 'zero_knowledge',
+  ): Promise<CloudVaultPushBody>;
+  vaultApplyCloudPull(
+    vaultDto: {
+      ciphertextB64: string;
+      nonceB64: string;
+      kdfSaltB64: string;
+      clientWrappedDekB64: string;
+    },
+    email: string,
+    password: string,
+  ): Promise<number>;
 }
 
 interface TauriInternals {
@@ -178,6 +225,20 @@ function createTauriTransport(): EasySshTransport {
     stopLocalTunnel: (tunnelId) => invoke('stop_local_tunnel', { tunnelId }),
     listActiveTunnels: () => invoke('list_active_tunnels'),
     launchMstsc: (localPort) => invoke('launch_mstsc', { localPort }),
+    vaultGenerateRecoveryKey: () => invoke('vault_generate_recovery_key'),
+    vaultExportBackupFile: (password) => invoke('vault_export_backup_file', { password }),
+    vaultImportBackupFile: (password) => invoke('vault_import_backup_file', { password }),
+    vaultPrepareCloudPush: (email, password, expectedVersion, recoveryMode) =>
+      invoke('vault_prepare_cloud_push', { email, password, expectedVersion, recoveryMode }),
+    vaultApplyCloudPull: (vaultDto, email, password) =>
+      invoke('vault_apply_cloud_pull', {
+        ciphertextB64: vaultDto.ciphertextB64,
+        nonceB64: vaultDto.nonceB64,
+        kdfSaltB64: vaultDto.kdfSaltB64,
+        clientWrappedDekB64: vaultDto.clientWrappedDekB64,
+        email,
+        password,
+      }),
   };
 }
 
@@ -233,27 +294,307 @@ function parseSshConfigLocal(raw: string): ConnectionProfile[] {
   return results;
 }
 
-const DEFAULT_PREFS: AppPreferences = {
-  themeMode: 'system',
-  scrollbackLines: 10000,
-  monitorIntervalSecs: 2,
-  sftpPollSecs: 3,
-  clipboardClearSecs: 30,
-  syncServerUrl: 'https://easyssh.pranavakshit.in',
-  biometricLockEnabled: false,
-  flagSecureEnabled: true,
-};
+interface PendingReq<T> {
+  resolve: (value: T) => void;
+  reject: (err: Error) => void;
+  timer: number;
+}
+
+interface WebRelayConn {
+  ws: WebSocket;
+  profileId: string;
+  execPending: Map<string, PendingReq<string>>;
+  sftpPending: Map<string, PendingReq<unknown>>;
+  monitorState: MonitorDeltaState;
+  closed: boolean;
+}
 
 function createWebTransport(): EasySshTransport {
-  const profiles = new Map<string, ConnectionProfile>();
-  const keys = new Map<string, StoredKeyBlob & { fingerprint: string; warning?: string }>();
-  const knownHosts = new Map<string, KnownHostEntry>();
-  let prefs: AppPreferences = { ...DEFAULT_PREFS };
+  const conns = new Map<string, WebRelayConn>();
+  const dataListeners = new Set<(sessionId: string, data: string) => void>();
+  const exitListeners = new Set<(sessionId: string, reason: string) => void>();
+
+  const requireAuthToken = (): string => {
+    const tok = getAccessToken();
+    if (!tok) {
+      throw new Error('Sign in on the Account tab to connect via the EasySSH web relay.');
+    }
+    return tok;
+  };
+
+  const getConn = (sessionId: string): WebRelayConn => {
+    const c = conns.get(sessionId);
+    if (!c || c.closed || c.ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Web SSH session is not connected.');
+    }
+    return c;
+  };
+
+  const sendExec = (sessionId: string, command: string, timeoutMs = 25000): Promise<string> => {
+    const c = getConn(sessionId);
+    const reqId = crypto.randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        c.execPending.delete(reqId);
+        reject(new Error('Remote command timed out.'));
+      }, timeoutMs);
+      c.execPending.set(reqId, { resolve, reject, timer });
+      c.ws.send(JSON.stringify({ type: 'exec', reqId, command }));
+    });
+  };
+
+  const sendSftp = <T,>(sessionId: string, frame: Record<string, unknown>, timeoutMs = 30000): Promise<T> => {
+    const c = getConn(sessionId);
+    const reqId = crypto.randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        c.sftpPending.delete(reqId);
+        reject(new Error('SFTP operation timed out.'));
+      }, timeoutMs);
+      c.sftpPending.set(reqId, {
+        resolve: (v) => resolve(v as T),
+        reject,
+        timer,
+      });
+      c.ws.send(JSON.stringify({ ...frame, reqId }));
+    });
+  };
+
+  const buildAuthPayload = (
+    token: string,
+    profile: ConnectionProfile,
+    cols: number,
+    rows: number,
+    trustHostKey: boolean,
+    passwordOverride?: string,
+  ) => {
+    const sec = webState.secrets.get(profile.id);
+    const hostKeyId = `${profile.host}:${profile.port}`;
+    const known = webState.knownHosts.get(hostKeyId);
+    const authMethod = passwordOverride ? 'password' : profile.authMethod;
+    let privateKey: string | undefined;
+    let passphrase: string | undefined = sec?.passphrase;
+    if (authMethod === 'private_key' && profile.keyId) {
+      const k = webState.keys.get(profile.keyId);
+      if (k) {
+        privateKey = k.privatePem;
+        if (!passphrase && k.passphrase) passphrase = k.passphrase;
+      }
+    }
+    return {
+      type: 'auth',
+      accessToken: token,
+      host: profile.host,
+      port: profile.port,
+      username: profile.username,
+      authMethod,
+      password: passwordOverride ?? sec?.password,
+      privateKey,
+      passphrase,
+      expectedFingerprint: known?.fingerprintSha256,
+      trustHostKey,
+      cols,
+      rows,
+    };
+  };
+
+  const openRelayConnection = async (
+    profileId: string,
+    cols: number,
+    rows: number,
+    trustHostKey: boolean,
+    passwordOverride?: string,
+  ): Promise<OpenSessionResult> => {
+    const profile = webState.profiles.get(profileId);
+    if (!profile) {
+      return { success: false, profileId, steps: [], error: 'Connection profile not found.' };
+    }
+    let token: string;
+    try {
+      token = requireAuthToken();
+    } catch (err) {
+      return {
+        success: false,
+        profileId,
+        steps: [
+          { step: 1, totalSteps: 4, label: 'Authenticate EasySSH account', state: 'error' },
+        ],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const startMs = performance.now();
+    const sessionId = crypto.randomUUID();
+    const hostKeyId = `${profile.host}:${profile.port}`;
+    const known = webState.knownHosts.get(hostKeyId);
+    const wsUrl = buildWsRelayUrl(webState.prefs.syncServerUrl);
+
+    return await new Promise<OpenSessionResult>((resolve) => {
+      let settled = false;
+      const ws = new WebSocket(wsUrl);
+      const conn: WebRelayConn = {
+        ws,
+        profileId,
+        execPending: new Map(),
+        sftpPending: new Map(),
+        monitorState: { prevCpu: new Map(), prevNet: new Map(), lastNetTs: 0 },
+        closed: false,
+      };
+
+      const failOpen = (message: string) => {
+        if (settled) return;
+        settled = true;
+        conn.closed = true;
+        conns.delete(sessionId);
+        try { ws.close(); } catch {}
+        resolve({
+          success: false,
+          profileId,
+          steps: [
+            { step: 1, totalSteps: 4, label: `Relay handshake (${profile.host}:${profile.port})`, state: 'error' },
+          ],
+          error: message,
+        });
+      };
+
+      const timer = window.setTimeout(() => failOpen('Timed out waiting for SSH relay response.'), 20000);
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify(buildAuthPayload(token, profile, cols, rows, trustHostKey, passwordOverride)));
+      };
+
+      ws.onerror = () => {
+        window.clearTimeout(timer);
+        failOpen('Could not open secure WebSocket connection to EasySSH relay.');
+      };
+
+      ws.onmessage = (ev) => {
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(String(ev.data));
+        } catch {
+          return;
+        }
+        const type = String(msg.type || '');
+        if (type === 'ready' && !settled) {
+          window.clearTimeout(timer);
+          settled = true;
+          const rttMs = Math.round(performance.now() - startMs);
+          const fp = String(msg.fingerprint || '');
+          if (fp) {
+            const now = new Date().toISOString();
+            webState.knownHosts.set(hostKeyId, {
+              hostKeyId,
+              keyType: known?.keyType || 'ssh-hostkey',
+              fingerprintSha256: fp,
+              firstSeen: known?.firstSeen || now,
+              lastSeen: now,
+            });
+          }
+          conns.set(sessionId, conn);
+          profile.lastConnected = new Date().toISOString();
+          const steps: HandshakeProgress[] = [
+            { step: 1, totalSteps: 4, label: `Relay handshake (${profile.host}:${profile.port})`, state: 'done', elapsedMs: rttMs },
+            { step: 2, totalSteps: 4, label: 'Verify host key (TOFU)', state: 'done' },
+            { step: 3, totalSteps: 4, label: 'Authenticate session', state: 'done' },
+            { step: 4, totalSteps: 4, label: 'Allocate xterm-256color PTY', state: 'done' },
+          ];
+          resolve({ success: true, sessionId, profileId, rttMs, steps });
+        } else if (type === 'host_key' && !settled) {
+          window.clearTimeout(timer);
+          settled = true;
+          conn.closed = true;
+          try { ws.close(); } catch {}
+          const fp = String(msg.fingerprint || '');
+          const kt = String(msg.keyType || 'ssh-key');
+          resolve({
+            success: false,
+            profileId,
+            steps: [
+              { step: 1, totalSteps: 4, label: `Relay handshake (${profile.host}:${profile.port})`, state: 'done' },
+              { step: 2, totalSteps: 4, label: 'Verify host key (TOFU)', state: 'error' },
+            ],
+            hostKeyPrompt: {
+              hostKeyId,
+              keyType: kt,
+              fingerprintSha256: fp,
+              isMismatch: Boolean(known && known.fingerprintSha256 !== fp),
+              expectedFingerprint: known?.fingerprintSha256,
+            },
+            error: known ? 'Host key mismatch detected!' : 'New host key — verify fingerprint to trust.',
+          });
+        } else if (type === 'error' && !settled) {
+          window.clearTimeout(timer);
+          failOpen(String(msg.message || 'SSH connection rejected.'));
+        } else if (type === 'data') {
+          const text = String(msg.data ?? '');
+          for (const cb of dataListeners) cb(sessionId, text);
+        } else if (type === 'exec_result') {
+          const id = String(msg.reqId || '');
+          const p = conn.execPending.get(id);
+          if (p) {
+            window.clearTimeout(p.timer);
+            conn.execPending.delete(id);
+            if (msg.ok) p.resolve(String(msg.output ?? ''));
+            else p.reject(new Error(String(msg.output || 'Remote command failed.')));
+          }
+        } else if (type === 'sftp_result') {
+          const id = String(msg.reqId || '');
+          const p = conn.sftpPending.get(id);
+          if (p) {
+            window.clearTimeout(p.timer);
+            conn.sftpPending.delete(id);
+            if (msg.ok) p.resolve(msg.data);
+            else p.reject(new Error(String(msg.error || 'SFTP operation failed.')));
+          }
+        } else if (type === 'closed') {
+          conn.closed = true;
+          conns.delete(sessionId);
+          for (const cb of exitListeners) cb(sessionId, String(msg.reason || 'Disconnected'));
+        }
+      };
+
+      ws.onclose = () => {
+        window.clearTimeout(timer);
+        if (!settled) {
+          failOpen('Connection closed before SSH session was ready.');
+          return;
+        }
+        if (!conn.closed) {
+          conn.closed = true;
+          conns.delete(sessionId);
+          for (const cb of exitListeners) cb(sessionId, 'Disconnected');
+        }
+        for (const p of conn.execPending.values()) {
+          window.clearTimeout(p.timer);
+          p.reject(new Error('Session closed.'));
+        }
+        conn.execPending.clear();
+        for (const p of conn.sftpPending.values()) {
+          window.clearTimeout(p.timer);
+          p.reject(new Error('Session closed.'));
+        }
+        conn.sftpPending.clear();
+      };
+    });
+  };
+
+  const detectRuntime = async (sessionId: string): Promise<'docker' | 'podman' | 'none'> => {
+    const out = (
+      await sendExec(
+        sessionId,
+        'if command -v docker >/dev/null 2>&1; then echo docker; elif command -v podman >/dev/null 2>&1; then echo podman; else echo none; fi',
+        8000,
+      )
+    ).trim();
+    if (out === 'docker' || out === 'podman') return out;
+    return 'none';
+  };
 
   return {
     isDesktop: false,
     async listProfiles() {
-      return [...profiles.values()]
+      return [...webState.profiles.values()]
         .filter((p) => !p.deleted)
         .sort((a, b) => (b.lastConnected || '').localeCompare(a.lastConnected || ''));
     },
@@ -264,14 +605,20 @@ function createWebTransport(): EasySshTransport {
         updatedAt: new Date().toISOString(),
         deleted: false,
       };
-      profiles.set(saved.id, saved);
+      webState.profiles.set(saved.id, saved);
+      const prevSec = webState.secrets.get(saved.id) ?? {};
+      webState.secrets.set(saved.id, {
+        password: draft.password || prevSec.password,
+        passphrase: draft.passphrase || prevSec.passphrase,
+      });
       return saved;
     },
     async deleteProfile(id) {
-      profiles.delete(id);
+      webState.profiles.delete(id);
+      webState.secrets.delete(id);
     },
     async listKeys() {
-      return [...keys.values()].map((k) => ({
+      return [...webState.keys.values()].map((k) => ({
         id: k.id,
         name: k.name,
         keyType: k.keyType,
@@ -286,7 +633,7 @@ function createWebTransport(): EasySshTransport {
       const kp = await generateEd25519KeyPair(name);
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
-      keys.set(id, {
+      webState.keys.set(id, {
         id,
         name,
         keyType: 'ssh-ed25519',
@@ -315,7 +662,7 @@ function createWebTransport(): EasySshTransport {
         : 'SHA256:imported';
       const warning = detectWeakKeyWarning(publicKey + '\n' + privatePem);
       const keyType = publicKey.trim().split(/\s+/)[0] || 'ssh-key';
-      keys.set(id, {
+      webState.keys.set(id, {
         id,
         name,
         keyType,
@@ -339,82 +686,123 @@ function createWebTransport(): EasySshTransport {
       };
     },
     async deleteKey(id) {
-      keys.delete(id);
+      webState.keys.delete(id);
     },
-    async deployPublicKey() {
-      throw new Error('Live SSH relay connects once easyssh-server is deployed (Phase 7).');
+    async deployPublicKey(keyId, profileId, passwordOverride) {
+      const key = webState.keys.get(keyId);
+      if (!key?.publicKey.trim()) throw new Error('Key not found or missing public key.');
+      const res = await openRelayConnection(profileId, 80, 24, true, passwordOverride);
+      if (!res.success || !res.sessionId) {
+        throw new Error(res.error || 'Could not connect to deploy public key.');
+      }
+      try {
+        const qPub = shellQuote(key.publicKey.trim());
+        await sendExec(
+          res.sessionId,
+          `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && (grep -qxF ${qPub} ~/.ssh/authorized_keys || echo ${qPub} >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys && echo OK`,
+          15000,
+        );
+        return `Installed ${key.name} into ~/.ssh/authorized_keys.`;
+      } finally {
+        const c = conns.get(res.sessionId);
+        if (c) {
+          c.closed = true;
+          c.ws.send(JSON.stringify({ type: 'close' }));
+          c.ws.close();
+          conns.delete(res.sessionId);
+        }
+      }
     },
     async importSshConfig(rawText) {
       if (!rawText) return [];
       const parsed = parseSshConfigLocal(rawText);
-      for (const p of parsed) profiles.set(p.id, p);
+      for (const p of parsed) webState.profiles.set(p.id, p);
       return parsed;
     },
     async listKnownHosts() {
-      return [...knownHosts.values()];
+      return [...webState.knownHosts.values()];
     },
     async removeKnownHost(hostKeyId) {
-      knownHosts.delete(hostKeyId);
+      webState.knownHosts.delete(hostKeyId);
     },
     async getPreferences() {
-      return { ...prefs };
+      return { ...webState.prefs };
     },
     async savePreferences(next) {
-      prefs = { ...next };
-      return { ...prefs };
+      webState.prefs = { ...next };
+      return { ...webState.prefs };
     },
     async setWindowTheme() {},
-    async testConnect(profileId) {
-      const p = profiles.get(profileId);
+    async testConnect(profileId, trustHostKey = false) {
+      const res = await openRelayConnection(profileId, 80, 24, trustHostKey);
+      if (res.success && res.sessionId) {
+        const c = conns.get(res.sessionId);
+        if (c) {
+          c.closed = true;
+          try { c.ws.send(JSON.stringify({ type: 'close' })); c.ws.close(); } catch {}
+          conns.delete(res.sessionId);
+        }
+      }
       return {
-        success: false,
-        steps: [
-          { step: 1, totalSteps: 4, label: `Relay handshake (${p?.host ?? 'host'}:${p?.port ?? 22})`, state: 'error' },
-          { step: 2, totalSteps: 4, label: 'Verify host key (TOFU)', state: 'pending' },
-          { step: 3, totalSteps: 4, label: 'Authenticate session', state: 'pending' },
-          { step: 4, totalSteps: 4, label: 'Allocate xterm-256color PTY', state: 'pending' },
-        ],
-        error: 'Web SSH relay (/ws/ssh) goes live in Phase 7 on easyssh.pranavakshit.in.',
+        success: res.success,
+        rttMs: res.rttMs ?? undefined,
+        steps: res.steps,
+        error: res.error ?? undefined,
+        hostKeyPrompt: res.hostKeyPrompt ?? undefined,
       };
     },
-    async openSession(profileId) {
-      const p = profiles.get(profileId);
-      return {
-        success: false,
-        profileId,
-        steps: [
-          { step: 1, totalSteps: 4, label: `Relay handshake (${p?.host ?? 'host'}:${p?.port ?? 22})`, state: 'error' },
-        ],
-        error: 'Web SSH relay (/ws/ssh) goes live in Phase 7 on easyssh.pranavakshit.in.',
-      };
+    async openSession(profileId, cols, rows, trustHostKey = false) {
+      return openRelayConnection(profileId, cols, rows, trustHostKey);
     },
-    async terminalWrite() {},
-    async terminalResize() {},
-    async closeSession() {},
-    async onTerminalData() {
-      return () => {};
+    async terminalWrite(sessionId, data) {
+      const c = conns.get(sessionId);
+      if (c && !c.closed && c.ws.readyState === WebSocket.OPEN) {
+        c.ws.send(JSON.stringify({ type: 'data', data }));
+      }
     },
-    async onTerminalExit() {
-      return () => {};
+    async terminalResize(sessionId, cols, rows) {
+      const c = conns.get(sessionId);
+      if (c && !c.closed && c.ws.readyState === WebSocket.OPEN) {
+        c.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+      }
+    },
+    async closeSession(sessionId) {
+      const c = conns.get(sessionId);
+      if (!c) return;
+      c.closed = true;
+      try { c.ws.send(JSON.stringify({ type: 'close' })); c.ws.close(); } catch {}
+      conns.delete(sessionId);
+    },
+    async onTerminalData(cb) {
+      dataListeners.add(cb);
+      return () => { dataListeners.delete(cb); };
+    },
+    async onTerminalExit(cb) {
+      exitListeners.add(cb);
+      return () => { exitListeners.delete(cb); };
     },
     async diagnoseHost(host, port) {
-      return {
-        host,
-        port,
-        tcpReachable: false,
-        error: 'Direct TCP diagnostics require EasySSH Desktop or the Phase 7 relay.',
-      };
+      try {
+        requireAuthToken();
+      } catch (err) {
+        return { host, port, tcpReachable: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      const apiBase = buildApiBase(webState.prefs.syncServerUrl);
+      const resp = await apiFetch(apiBase, '/v1/relay/diagnose', {
+        method: 'POST',
+        body: JSON.stringify({ host, port }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return { host, port, tcpReachable: false, error: data.error || 'Diagnostics probe failed.' };
+      }
+      return data as DiagnosticsResult;
     },
     async sendWol() {
-      throw new Error('Wake-on-LAN requires local UDP broadcast (use EasySSH Desktop or Android).');
+      throw new Error('Wake-on-LAN sends local UDP broadcasts — use EasySSH Desktop or Android on your home network.');
     },
     async getDataDirStatus() {
-      return {
-        isPortable: false,
-        configured: true,
-        dataDir: null,
-        defaultDir: '',
-      };
+      return { isPortable: false, configured: true, dataDir: null, defaultDir: '' };
     },
     async pickDataDir() {
       return null;
@@ -432,83 +820,142 @@ function createWebTransport(): EasySshTransport {
       URL.revokeObjectURL(url);
       return filename;
     },
-    async sftpList() {
-      throw new Error('SFTP relay goes live in Phase 7 on easyssh.pranavakshit.in.');
+    sftpList: (sessionId, path) =>
+      sendSftp<SftpListResult>(sessionId, { type: 'sftp_list', path }),
+    sftpReadText: (sessionId, path) =>
+      sendSftp<string>(sessionId, { type: 'sftp_read_text', path }),
+    sftpWriteText: async (sessionId, path, content) => {
+      await sendSftp<null>(sessionId, { type: 'sftp_write_text', path, content });
     },
-    async sftpReadText() {
-      throw new Error('SFTP relay goes live in Phase 7.');
+    sftpMkdir: async (sessionId, path) => {
+      await sendSftp<null>(sessionId, { type: 'sftp_mkdir', path });
     },
-    async sftpWriteText() {
-      throw new Error('SFTP relay goes live in Phase 7.');
+    sftpRename: async (sessionId, oldPath, newPath) => {
+      await sendSftp<null>(sessionId, { type: 'sftp_rename', oldPath, newPath });
     },
-    async sftpMkdir() {
-      throw new Error('SFTP relay goes live in Phase 7.');
+    sftpDelete: async (sessionId, path, isDir, recursive) => {
+      await sendSftp<null>(sessionId, { type: 'sftp_delete', path, isDir, recursive });
     },
-    async sftpRename() {
-      throw new Error('SFTP relay goes live in Phase 7.');
+    sftpChmod: async (sessionId, path, octalMode) => {
+      await sendSftp<null>(sessionId, { type: 'sftp_chmod', path, octalMode });
     },
-    async sftpDelete() {
-      throw new Error('SFTP relay goes live in Phase 7.');
+    sftpUploadBytes: (sessionId, remotePath, bytesB64) =>
+      sendSftp<number>(sessionId, { type: 'sftp_upload_bytes', remotePath, bytesB64 }, 60000),
+    sftpDownloadBytes: (sessionId, remotePath) =>
+      sendSftp<string>(sessionId, { type: 'sftp_download_bytes', remotePath }, 60000),
+    async monitorSnapshot(sessionId) {
+      const c = getConn(sessionId);
+      const raw = await sendExec(sessionId, buildMonitorScript(), 15000);
+      return parseMonitorSnapshot(raw, c.monitorState);
     },
-    async sftpChmod() {
-      throw new Error('SFTP relay goes live in Phase 7.');
+    async opsListProcesses(sessionId) {
+      const raw = await sendExec(sessionId, 'ps aux --sort=-%cpu | head -n 120', 12000);
+      return parsePsAux(raw);
     },
-    async sftpUploadBytes() {
-      throw new Error('SFTP relay goes live in Phase 7.');
+    async opsKillProcess(sessionId, pid, signal, useSudo) {
+      const safePid = validatePid(pid);
+      const sig = signal === 'SIGKILL' ? '-KILL' : '-TERM';
+      await sendExec(sessionId, opsCmd(useSudo, ['kill', sig, String(safePid)]), 10000);
     },
-    async sftpDownloadBytes() {
-      throw new Error('SFTP relay goes live in Phase 7.');
+    async opsListSystemd(sessionId) {
+      const raw = await sendExec(
+        sessionId,
+        'systemctl list-units --type=service --all --no-pager --no-legend 2>/dev/null',
+        12000,
+      );
+      return parseSystemctlUnits(raw);
     },
-    async monitorSnapshot() {
-      throw new Error('Monitoring relay goes live in Phase 7.');
+    async opsSystemdAction(sessionId, unit, action, useSudo) {
+      const safeUnit = validateSystemdUnit(unit);
+      await sendExec(sessionId, opsCmd(useSudo, ['systemctl', action, safeUnit]), 20000);
     },
-    async opsListProcesses() {
-      throw new Error('Ops relay goes live in Phase 7.');
+    async opsFetchJournal(sessionId, unit, lines, useSudo) {
+      const safeUnit = validateSystemdUnit(unit);
+      const n = String(Math.min(500, Math.max(10, Math.floor(lines))));
+      return sendExec(sessionId, opsCmd(useSudo, ['journalctl', '-u', safeUnit, '-n', n, '--no-pager']), 15000);
     },
-    async opsKillProcess() {
-      throw new Error('Ops relay goes live in Phase 7.');
+    async opsSecurityPosture(sessionId) {
+      const raw = await sendExec(sessionId, buildSecurityPostureScript(), 15000);
+      return parseSecurityPosture(raw);
     },
-    async opsListSystemd() {
-      throw new Error('Ops relay goes live in Phase 7.');
+    async dockerList(sessionId, useSudo) {
+      const runtime = await detectRuntime(sessionId);
+      if (runtime === 'none') {
+        return { runtime, containers: [], error: 'Neither docker nor podman is installed on this host.' };
+      }
+      const psRaw = await sendExec(sessionId, opsCmd(useSudo, [runtime, 'ps', '-a', '--format', '{{json .}}']), 15000);
+      if (psRaw.toLowerCase().includes('permission denied')) {
+        return {
+          runtime,
+          containers: [],
+          error: "Permission denied. Enable 'Use sudo -n for Docker/Systemd' in this host profile.",
+        };
+      }
+      const containers = parseDockerPsJson(psRaw);
+      if (containers.length > 0) {
+        try {
+          const statsRaw = await sendExec(
+            sessionId,
+            opsCmd(useSudo, [runtime, 'stats', '--no-stream', '--format', '{{json .}}']),
+            12000,
+          );
+          mergeDockerStats(containers, statsRaw);
+        } catch {
+          // stats are optional enrichment
+        }
+      }
+      return { runtime, containers };
     },
-    async opsSystemdAction() {
-      throw new Error('Ops relay goes live in Phase 7.');
+    async dockerAction(sessionId, runtime, containerId, action, useSudo) {
+      if (runtime !== 'docker' && runtime !== 'podman') throw new Error('Unsupported container runtime.');
+      const safeId = validateContainerId(containerId);
+      const args = action === 'rm' ? [runtime, 'rm', '-f', safeId] : [runtime, action, safeId];
+      await sendExec(sessionId, opsCmd(useSudo, args), 30000);
     },
-    async opsFetchJournal() {
-      throw new Error('Ops relay goes live in Phase 7.');
+    async dockerLogs(sessionId, runtime, containerId, tail, useSudo) {
+      if (runtime !== 'docker' && runtime !== 'podman') throw new Error('Unsupported container runtime.');
+      const safeId = validateContainerId(containerId);
+      const n = String(Math.min(1000, Math.max(20, Math.floor(tail))));
+      return sendExec(sessionId, opsCmd(useSudo, [runtime, 'logs', '--tail', n, safeId]), 15000);
     },
-    async opsSecurityPosture() {
-      throw new Error('Ops relay goes live in Phase 7.');
+    async dockerInspect(sessionId, runtime, containerId, useSudo) {
+      if (runtime !== 'docker' && runtime !== 'podman') throw new Error('Unsupported container runtime.');
+      const safeId = validateContainerId(containerId);
+      return sendExec(sessionId, opsCmd(useSudo, [runtime, 'inspect', safeId]), 15000);
     },
-    async dockerList() {
-      throw new Error('Docker relay goes live in Phase 7.');
+    async dockerImagesVolumes(sessionId, runtime, useSudo) {
+      if (runtime !== 'docker' && runtime !== 'podman') throw new Error('Unsupported container runtime.');
+      const imgs = await sendExec(
+        sessionId,
+        opsCmd(useSudo, [runtime, 'images', '--format', '{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.ID}}']),
+        12000,
+      ).catch(() => '');
+      const vols = await sendExec(
+        sessionId,
+        opsCmd(useSudo, [runtime, 'volume', 'ls', '--format', '{{.Name}}\t{{.Driver}}']),
+        12000,
+      ).catch(() => '');
+      return [imgs, vols];
     },
-    async dockerAction() {
-      throw new Error('Docker relay goes live in Phase 7.');
+    async dockerPruneImages(sessionId, runtime, useSudo) {
+      if (runtime !== 'docker' && runtime !== 'podman') throw new Error('Unsupported container runtime.');
+      return sendExec(sessionId, opsCmd(useSudo, [runtime, 'image', 'prune', '-f']), 30000);
     },
-    async dockerLogs() {
-      throw new Error('Docker relay goes live in Phase 7.');
+    async dockerComposeAction(sessionId, project, action, useSudo) {
+      const safeProj = validateContainerId(project);
+      const prefix = useSudo ? 'sudo -n ' : '';
+      const sub = action === 'up' ? 'up -d' : action === 'restart' ? 'restart' : 'down';
+      return sendExec(sessionId, `${prefix}docker compose -p ${shellQuote(safeProj)} ${sub}`, 60000);
     },
-    async dockerInspect() {
-      throw new Error('Docker relay goes live in Phase 7.');
+    async opsPowerAction(sessionId, action, useSudo) {
+      const args = action === 'reboot' ? ['shutdown', '-r', 'now'] : ['shutdown', '-h', 'now'];
+      return sendExec(sessionId, opsCmd(useSudo, args), 10000);
     },
-    async dockerImagesVolumes() {
-      throw new Error('Docker relay goes live in Phase 7.');
+    async opsXrdpStatus(sessionId) {
+      return sendExec(sessionId, buildXrdpStatusScript(), 10000);
     },
-    async dockerPruneImages() {
-      throw new Error('Docker relay goes live in Phase 7.');
-    },
-    async dockerComposeAction() {
-      throw new Error('Docker relay goes live in Phase 7.');
-    },
-    async opsPowerAction() {
-      throw new Error('Power relay goes live in Phase 7.');
-    },
-    async opsXrdpStatus() {
-      throw new Error('XRDP relay goes live in Phase 7.');
-    },
-    async opsExecRaw() {
-      throw new Error('Exec relay goes live in Phase 7.');
+    async opsExecRaw(sessionId, command) {
+      return sendExec(sessionId, command, 25000);
     },
     async startLocalTunnel() {
       throw new Error('Browsers cannot bind local TCP sockets — copy the OpenSSH command shown or use EasySSH Desktop/Android.');
@@ -519,6 +966,49 @@ function createWebTransport(): EasySshTransport {
     },
     async launchMstsc() {
       throw new Error('Download the .rdp file on Web or use EasySSH Desktop to launch mstsc.exe.');
+    },
+    async vaultGenerateRecoveryKey() {
+      return generateRecoveryKey();
+    },
+    async vaultExportBackupFile(password) {
+      if (password.length < 8) {
+        throw new Error('Backup passphrase must be at least 8 characters.');
+      }
+      const env = await exportEncryptedBackup(JSON.stringify(exportWebVaultPayload()), password);
+      const filename = `easyssh-backup-${new Date().toISOString().slice(0, 10)}.easyssh`;
+      const blob = new Blob([JSON.stringify(env, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      return filename;
+    },
+    async vaultImportBackupFile(password, envelopeJson) {
+      if (!envelopeJson) {
+        throw new Error('Select a .easyssh backup file first.');
+      }
+      const env = JSON.parse(envelopeJson) as BackupFileEnvelope;
+      const pt = await importEncryptedBackup(env, password);
+      const payload = JSON.parse(pt) as VaultPayload;
+      mergeWebVaultPayload(payload);
+      return (payload.profiles?.length ?? 0) + (payload.keys?.length ?? 0);
+    },
+    async vaultPrepareCloudPush(email, password, expectedVersion, recoveryMode) {
+      return buildCloudVaultPush(
+        JSON.stringify(exportWebVaultPayload()),
+        email,
+        password,
+        expectedVersion,
+        recoveryMode,
+      );
+    },
+    async vaultApplyCloudPull(vaultDto, email, password) {
+      const pt = await decryptCloudVaultPull(vaultDto, email, password);
+      const payload = JSON.parse(pt) as VaultPayload;
+      mergeWebVaultPayload(payload);
+      return (payload.profiles?.length ?? 0) + (payload.keys?.length ?? 0);
     },
   };
 }
