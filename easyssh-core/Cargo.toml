@@ -1,0 +1,24 @@
+[package]
+name = "easyssh-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared core models, shell-safety helpers, SSRF guards, parsers, TOFU known_hosts, and E2EE vault crypto for EasySSH."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+base64.workspace = true
+data-encoding.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+aes-gcm.workspace = true
+argon2.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+regex.workspace = true

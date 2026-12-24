@@ -81,9 +81,10 @@ fun AppNavigation(viewModel: MainViewModel, onPickKey: ((String) -> Unit) -> Uni
                 viewModel = viewModel,
                 onAddProfile = { navController.navigate("add_profile") },
                 onConnect = { profile ->
-                    viewModel.connect(profile, navController.context)
-                    navController.navigate("connected") {
-                        popUpTo("profiles") { inclusive = true }
+                    viewModel.connect(profile, navController.context) {
+                        navController.navigate("connected") {
+                            popUpTo("profiles") { inclusive = true }
+                        }
                     }
                 }
             )
@@ -272,7 +273,13 @@ fun AddProfileScreen(viewModel: MainViewModel, onPickKey: ((String) -> Unit) -> 
             Button(
                 onClick = {
                     if (name.isNotBlank() && host.isNotBlank() && keyPath.isNotBlank()) {
-                        viewModel.addProfile(name, host, username, keyPath, passphrase.takeIf { it.isNotBlank() })
+                        viewModel.addProfile(
+                            name = name,
+                            host = host,
+                            username = username,
+                            keyPath = keyPath,
+                            passphrase = passphrase.takeIf { it.isNotBlank() }
+                        )
                         onBack()
                     }
                 },

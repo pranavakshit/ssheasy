@@ -1,4 +1,14 @@
 grafana/data/
 prometheus/data/
 .vscode/
+.venv/
 key/
+target/
+easyssh-ui/node_modules/
+easyssh-ui/dist/
+easyssh-desktop/src-tauri/target/
+.env
+*.db
+*.db-wal
+*.db-shm
+easyssh-server/static/

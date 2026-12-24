@@ -1,0 +1,22 @@
+{
+  "aadUtf8": "vector-user:v1:s1",
+  "email": "vector@easyssh.test",
+  "expectedAuthKeyB64": "Y/8QdoTXEz1/34Y5YAWAF9S9J6hwXRWB43m5BdTO24U=",
+  "expectedKekB64": "d+b/VAUuw5nT0Iy+joAfHfXmvT5bYoNHMynhw3OVqmo=",
+  "expectedPlaintextUtf8": "{\"hello\":\"cross-platform-easyssh\"}",
+  "kdfParams": {
+    "iterations": 1,
+    "memoryKib": 8192,
+    "parallelism": 1
+  },
+  "password": "EasySSH-Test-Password-2026!",
+  "saltB64": "AQIDBAUGBwgJCgsMDQ4PEA==",
+  "vault": {
+    "ciphertextB64": "m/u7ARnaJw289k8S9GbRcpeHIDp4h5UhBn6bUPQuKRtYYLclW8+YKSb0OmBZPYPXb7s=",
+    "nonceB64": "jU7+1ezhJOeVHncf"
+  },
+  "wrappedDek": {
+    "ciphertextB64": "vR1UkyDPFDL1V/+fHH32UiDktZ6t3lfwSu41G4GdD3iNcgxeW45McU5xg6Ef/fgl",
+    "nonceB64": "2g7yTS/vYTPehG/A"
+  }
+}
