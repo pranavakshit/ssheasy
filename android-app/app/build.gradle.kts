@@ -10,12 +10,22 @@ android {
 
     defaultConfig {
         applicationId = "in.pranavakshit.easyssh"
-        minSdk = 24
+        minSdk = 23
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    // Build separate 32-bit (armeabi-v7a) and 64-bit (arm64-v8a) APKs
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("armeabi-v7a", "arm64-v8a")
+            isUniversalApk = false
+        }
     }
 
     buildTypes {

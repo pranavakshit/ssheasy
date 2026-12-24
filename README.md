@@ -50,9 +50,10 @@ Set-Location easyssh-desktop\src-tauri; npx -y @tauri-apps/cli@2 build --bundles
 # Windows Native Desktop — Portable Standalone EXE (asks once for data folder -> remembers forever)
 cargo build --release -p easyssh-desktop --features portable
 
-# Android cross-platform crypto test (tests/vault_vectors.json) + debug APK
+# Android 32-bit (armeabi-v7a) + 64-bit (arm64-v8a) APKs + cross-platform crypto test (tests/vault_vectors.json)
 Set-Location android-app
 .\gradlew.bat testDebugUnitTest assembleDebug --no-daemon
+# Outputs: app-armeabi-v7a-debug.apk (32-bit) & app-arm64-v8a-debug.apk (64-bit) — minSdk 23 (Android 6.0+), phone/tablet/foldable/TV responsive UI
 
 # Legacy WPF fallback
 dotnet build EasySSH/EasySSH.csproj -c Release

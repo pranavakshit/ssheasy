@@ -5,7 +5,7 @@ import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.params.Argon2Parameters
 import org.bouncycastle.crypto.params.HKDFParameters
-import java.util.Base64
+import org.bouncycastle.util.encoders.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -61,8 +61,8 @@ object CrossPlatformVaultCrypto {
     }
 
     fun decryptAead(key: ByteArray, nonceB64: String, ciphertextB64: String, aad: ByteArray): ByteArray {
-        val nonce = Base64.getDecoder().decode(nonceB64)
-        val ct = Base64.getDecoder().decode(ciphertextB64)
+        val nonce = Base64.decode(nonceB64)
+        val ct = Base64.decode(ciphertextB64)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
         cipher.updateAAD(aad)

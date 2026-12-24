@@ -154,37 +154,8 @@ private fun HomeScaffold(
     onConnect: (ConnectionProfile) -> Unit,
 ) {
     var tab by remember { mutableIntStateOf(0) }
-    Scaffold(
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    icon = { Icon(Icons.Default.Dns, contentDescription = "Hosts") },
-                    label = { Text("Hosts") },
-                    selected = tab == 0,
-                    onClick = { tab = 0 },
-                )
-                NavigationBarItem(
-                    icon = { Icon(Icons.Default.Key, contentDescription = "Keys") },
-                    label = { Text("Keys") },
-                    selected = tab == 1,
-                    onClick = { tab = 1 },
-                )
-                NavigationBarItem(
-                    icon = { Icon(Icons.Default.Person, contentDescription = "Account") },
-                    label = { Text("Account") },
-                    selected = tab == 2,
-                    onClick = { tab = 2 },
-                )
-                NavigationBarItem(
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                    label = { Text("Settings") },
-                    selected = tab == 3,
-                    onClick = { tab = 3 },
-                )
-            }
-        },
-    ) { padding ->
-        Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+    val content: @Composable (Modifier) -> Unit = { mod ->
+        Box(modifier = mod.fillMaxSize()) {
             when (tab) {
                 0 -> ProfilesScreen(viewModel, onAddProfile, onEditProfile, onConnect)
                 1 -> KeysScreen(viewModel)
@@ -193,55 +164,167 @@ private fun HomeScaffold(
             }
         }
     }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 600.dp
+        if (useRail) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                NavigationRail {
+                    NavigationRailItem(
+                        icon = { Icon(Icons.Default.Dns, contentDescription = "Hosts") },
+                        label = { Text("Hosts") },
+                        selected = tab == 0,
+                        onClick = { tab = 0 },
+                    )
+                    NavigationRailItem(
+                        icon = { Icon(Icons.Default.Key, contentDescription = "Keys") },
+                        label = { Text("Keys") },
+                        selected = tab == 1,
+                        onClick = { tab = 1 },
+                    )
+                    NavigationRailItem(
+                        icon = { Icon(Icons.Default.Person, contentDescription = "Account") },
+                        label = { Text("Account") },
+                        selected = tab == 2,
+                        onClick = { tab = 2 },
+                    )
+                    NavigationRailItem(
+                        icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                        label = { Text("Settings") },
+                        selected = tab == 3,
+                        onClick = { tab = 3 },
+                    )
+                }
+                content(Modifier.weight(1f))
+            }
+        } else {
+            Scaffold(
+                bottomBar = {
+                    NavigationBar {
+                        NavigationBarItem(
+                            icon = { Icon(Icons.Default.Dns, contentDescription = "Hosts") },
+                            label = { Text("Hosts") },
+                            selected = tab == 0,
+                            onClick = { tab = 0 },
+                        )
+                        NavigationBarItem(
+                            icon = { Icon(Icons.Default.Key, contentDescription = "Keys") },
+                            label = { Text("Keys") },
+                            selected = tab == 1,
+                            onClick = { tab = 1 },
+                        )
+                        NavigationBarItem(
+                            icon = { Icon(Icons.Default.Person, contentDescription = "Account") },
+                            label = { Text("Account") },
+                            selected = tab == 2,
+                            onClick = { tab = 2 },
+                        )
+                        NavigationBarItem(
+                            icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                            label = { Text("Settings") },
+                            selected = tab == 3,
+                            onClick = { tab = 3 },
+                        )
+                    }
+                },
+            ) { padding ->
+                content(Modifier.padding(padding))
+            }
+        }
+    }
 }
 
 @Composable
 fun ConnectedScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
     var selectedTab by remember { mutableIntStateOf(0) }
-
-    Scaffold(
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    icon = { Icon(Icons.Default.Terminal, contentDescription = "Terminal") },
-                    label = { Text("Terminal") },
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                )
-                NavigationBarItem(
-                    icon = { Icon(Icons.Default.Folder, contentDescription = "SFTP") },
-                    label = { Text("SFTP") },
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                )
-                NavigationBarItem(
-                    icon = { Icon(Icons.Default.BarChart, contentDescription = "Monitor") },
-                    label = { Text("Monitor") },
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                )
-                NavigationBarItem(
-                    icon = { Icon(Icons.Default.Inventory2, contentDescription = "Containers") },
-                    label = { Text("Docker") },
-                    selected = selectedTab == 3,
-                    onClick = { selectedTab = 3 },
-                )
-                NavigationBarItem(
-                    icon = { Icon(Icons.Default.MoreHoriz, contentDescription = "Ops") },
-                    label = { Text("Ops") },
-                    selected = selectedTab == 4,
-                    onClick = { selectedTab = 4 },
-                )
-            }
-        },
-    ) { padding ->
-        Box(modifier = Modifier.padding(padding)) {
+    val content: @Composable (Modifier) -> Unit = { mod ->
+        Box(modifier = mod.fillMaxSize()) {
             when (selectedTab) {
                 0 -> TerminalScreen(viewModel = viewModel, onDisconnect = onDisconnect)
                 1 -> ExplorerScreen(viewModel = viewModel, onDisconnect = onDisconnect)
                 2 -> MonitorScreen(viewModel = viewModel)
                 3 -> ContainersScreen(viewModel = viewModel, onOpenShell = { selectedTab = 0 })
                 else -> OpsExtrasScreen(viewModel = viewModel, onOpenTerminal = { selectedTab = 0 })
+            }
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 600.dp
+        if (useRail) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                NavigationRail {
+                    NavigationRailItem(
+                        icon = { Icon(Icons.Default.Terminal, contentDescription = "Terminal") },
+                        label = { Text("Terminal") },
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                    )
+                    NavigationRailItem(
+                        icon = { Icon(Icons.Default.Folder, contentDescription = "SFTP") },
+                        label = { Text("SFTP") },
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                    )
+                    NavigationRailItem(
+                        icon = { Icon(Icons.Default.BarChart, contentDescription = "Monitor") },
+                        label = { Text("Monitor") },
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                    )
+                    NavigationRailItem(
+                        icon = { Icon(Icons.Default.Inventory2, contentDescription = "Containers") },
+                        label = { Text("Docker") },
+                        selected = selectedTab == 3,
+                        onClick = { selectedTab = 3 },
+                    )
+                    NavigationRailItem(
+                        icon = { Icon(Icons.Default.MoreHoriz, contentDescription = "Ops") },
+                        label = { Text("Ops") },
+                        selected = selectedTab == 4,
+                        onClick = { selectedTab = 4 },
+                    )
+                }
+                content(Modifier.weight(1f))
+            }
+        } else {
+            Scaffold(
+                bottomBar = {
+                    NavigationBar {
+                        NavigationBarItem(
+                            icon = { Icon(Icons.Default.Terminal, contentDescription = "Terminal") },
+                            label = { Text("Terminal") },
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                        )
+                        NavigationBarItem(
+                            icon = { Icon(Icons.Default.Folder, contentDescription = "SFTP") },
+                            label = { Text("SFTP") },
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                        )
+                        NavigationBarItem(
+                            icon = { Icon(Icons.Default.BarChart, contentDescription = "Monitor") },
+                            label = { Text("Monitor") },
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                        )
+                        NavigationBarItem(
+                            icon = { Icon(Icons.Default.Inventory2, contentDescription = "Containers") },
+                            label = { Text("Docker") },
+                            selected = selectedTab == 3,
+                            onClick = { selectedTab = 3 },
+                        )
+                        NavigationBarItem(
+                            icon = { Icon(Icons.Default.MoreHoriz, contentDescription = "Ops") },
+                            label = { Text("Ops") },
+                            selected = selectedTab == 4,
+                            onClick = { selectedTab = 4 },
+                        )
+                    }
+                },
+            ) { padding ->
+                content(Modifier.padding(padding))
             }
         }
     }

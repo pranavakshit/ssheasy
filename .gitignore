@@ -7,6 +7,7 @@ target/
 easyssh-ui/node_modules/
 easyssh-ui/dist/
 dist-windows/
+dist-android/
 *.tsbuildinfo
 easyssh-desktop/src-tauri/target/
 .env
