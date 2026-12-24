@@ -18,6 +18,7 @@ import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Settings
@@ -32,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.*
 import `in`.pranavakshit.easyssh.data.ConnectionProfile
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.screens.ContainersScreen
 import `in`.pranavakshit.easyssh.ui.screens.ExplorerScreen
 import `in`.pranavakshit.easyssh.ui.screens.KeysScreen
 import `in`.pranavakshit.easyssh.ui.screens.MonitorScreen
@@ -199,6 +201,12 @@ fun ConnectedScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                 )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.Inventory2, contentDescription = "Containers") },
+                    label = { Text("Docker") },
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                )
             }
         },
     ) { padding ->
@@ -206,7 +214,8 @@ fun ConnectedScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
             when (selectedTab) {
                 0 -> TerminalScreen(viewModel = viewModel, onDisconnect = onDisconnect)
                 1 -> ExplorerScreen(viewModel = viewModel, onDisconnect = onDisconnect)
-                else -> MonitorScreen(viewModel = viewModel)
+                2 -> MonitorScreen(viewModel = viewModel)
+                else -> ContainersScreen(viewModel = viewModel, onOpenShell = { selectedTab = 0 })
             }
         }
     }

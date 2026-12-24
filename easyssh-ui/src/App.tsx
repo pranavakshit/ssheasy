@@ -26,6 +26,7 @@ import type {
   ThemeMode,
 } from './platform/types';
 import { HostsView } from './views/HostsView';
+import { ContainersView } from './views/ContainersView';
 import { KeysView } from './views/KeysView';
 import { MonitorView } from './views/MonitorView';
 import { SettingsView } from './views/SettingsView';
@@ -50,11 +51,6 @@ interface Toast {
 }
 
 const PHASE_COPY: Partial<Record<NavSection, { title: string; phase: string; desc: string }>> = {
-  containers: {
-    title: 'Containers',
-    phase: 'Phase 5',
-    desc: 'Docker & Podman management with dedicated Start / Stop / Restart buttons, Logs, Inspect, Shell, Compose Stacks, Images & Volumes.',
-  },
   tunnels: {
     title: 'Tunnels & XRDP',
     phase: 'Phase 6',
@@ -324,6 +320,19 @@ export function App() {
           <MonitorView
             session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
             defaultIntervalSecs={prefs.monitorIntervalSecs}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'containers' && (
+          <ContainersView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            onExecInTerminal={(cmd) => {
+              const cur = tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0];
+              if (cur?.connected) {
+                transport.terminalWrite(cur.sessionId, cmd).catch(() => {});
+                setSection('terminal');
+              }
+            }}
             onToast={pushToast}
           />
         )}
