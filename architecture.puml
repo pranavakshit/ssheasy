@@ -1,35 +1,85 @@
 @startuml
-!define RECTANGLE class
+title EasySSH
 
 skinparam componentStyle uml2
+skinparam shadowing false
+skinparam packageStyle rectangle
 
-actor "User (Browser)" as user
+actor "Windows User" as user_win
+actor "Web Browser User" as user_web
+actor "Android User" as user_android
 
-node "Docker Compose Environment" {
-  component "Nginx" as nginx {
-    artifact "Web Frontend (HTML/JS)" as frontend
-    artifact "WASM SSH/SFTP Client" as wasm
-  }
+package "Shared Core & Frontend" {
+  component "easyssh-core (Rust)\nModels, ShellQuote, SSRF,\nParsers, TOFU, Argon2id/AES-GCM" as core_lib
+  component "easyssh-ui (React + TS + Vite)\nSystem/Light/Dark, xterm.js,\nSFTP, Monitor, Docker, XRDP, Account" as ui_shared
+}
 
-  component "Proxy (Golang)" as proxy
-  
-  component "Prometheus" as prometheus
+package "Windows Native Client (easyssh-desktop)" {
+  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops,\nEd25519 Keygen, WoL, Diagnostics" as desktop_tauri
+  database "Windows DPAPI\nvault_local.json" as dpapi
+  component "mstsc.exe\n(Loopback Tunnel)" as mstsc
+}
+
+package "Android Native Client (in.pranavakshit.easyssh)" {
+  component "Compose App (Kotlin)\nCanvas ANSI Terminal, SFTP,\nMonitor, Docker, Account, FLAG_SECURE" as android_app
+  database "Android Keystore\nAES-256-GCM" as keystore
+  component "KeepAliveService\n(Foreground Notification)" as keepalive
+  component "External RDP App\n(rdp:// Handoff)" as rdp_ext
+}
+
+cloud "Cloudflare (Proxied TLS)" as cf
+
+node "Oracle VM — /opt/easyssh (aarch64)" {
+  component "Nginx Reverse Proxy\nCertbot TLS, Real-IP,\nCSP/HSTS, WS access_log off" as nginx_edge
+  component "easyssh-server (Rust axum)\nNon-root UID 10001, read_only,\n127.0.0.1:8088" as server_axum
+  artifact "Static Web UI\n(easyssh-ui/dist)" as static_ui
+  artifact "Legal & Deletion HTML\n/privacy /eula /tnc /account/delete" as legal_pages
+  component "Sync / Auth / 2FA API\n/v1/* (Dual-Mode, TOTP, GDPR)" as api_sync
+  database "SQLite WAL\n/opt/easyssh/data/easyssh.db" as sqlite_wal
+  database "Isolated KMS Key\n/opt/easyssh/secrets (chmod 400)" as kms_key
+}
+
+node "Target Infrastructure" {
+  component "Target SSH/SFTP/Docker/\nSystemd/XRDP Servers" as target_ssh
+}
+
+package "Legacy Reference Stack (Intact Fallback)" {
+  component "Legacy WPF (EasySSH/)\nSSH.NET 2026.0.1" as legacy_wpf
+  component "Legacy WASM UI (web/)" as legacy_wasm
+  component "Legacy Go Proxy (proxy/)" as legacy_proxy
+  component "Prometheus" as prom
   component "Grafana" as grafana
-  
-  component "Test SSHD Container" as testsshd
 }
 
-node "Target Environment" {
-  component "Target SSH Server" as target_ssh
-}
+user_win -[#2F81F7]-> ui_shared : Interacts (Desktop)
+ui_shared -[#9A6700]-> desktop_tauri : Tauri IPC
+desktop_tauri -[#D29922]-> core_lib : Reuses crate
+desktop_tauri -[#F85149]-> dpapi : Encrypts creds/keys
+desktop_tauri -[#39C5CF]-> target_ssh : Direct TCP SSH/SFTP/Ops
+desktop_tauri -[#FF7B72]-> mstsc : Ephemeral :0 -> :3389
+desktop_tauri -[#56D364]-> api_sync : Optional HTTPS Sync
 
-user --> frontend : HTTP/HTTPS
-user --> wasm : Downloads WASM
-wasm --> proxy : WebSocket (tunnels TCP)
+user_web -[#3FB950]-> cf : HTTPS / WSS
+cf -[#D2A8FF]-> nginx_edge : CF-Connecting-IP + TLS
+ui_shared -[#CF222E]-> nginx_edge : Web /v1/* + /ws/ssh
+nginx_edge -[#56D4DD]-> server_axum : Loopback proxy
+server_axum -[#FFA657]-> core_lib : Reuses crate
+server_axum -[#0969DA]-> static_ui : Serves /
+server_axum -[#1A7F37]-> legal_pages : Serves legal routes
+server_axum -[#7EE787]-> sqlite_wal : Users/Vault/10 Snapshots
+server_axum -[#FF9BCE]-> kms_key : Easy Recovery DEK wrap
+server_axum -[#8B949E]-> target_ssh : Zero-log SSRF-guarded relay
 
-proxy --> target_ssh : TCP (SSH/SFTP connections)
-proxy --> testsshd : TCP (SSH/SFTP testing connections)
+user_android -[#A371F7]-> android_app : Interacts (Mobile)
+android_app -[#BC8CFF]-> keystore : Encrypts creds/keys
+android_app -[#E3B341]-> keepalive : Keeps session alive
+android_app -[#58A6FF]-> target_ssh : Direct TCP SSHJ/SFTP/Ops
+android_app -[#F78166]-> rdp_ext : rdp:// Intent
+android_app -[#79C0FF]-> api_sync : Optional HTTPS Sync
 
-prometheus --> proxy : Scrapes metrics
-grafana --> prometheus : Queries metrics
+legacy_wpf -[#8250DF]-> target_ssh : Fallback WPF SSH
+legacy_wasm -[#1B7C83]-> legacy_proxy : WebSocket (legacy)
+legacy_proxy -[#6E7781]-> target_ssh : TCP (legacy)
+prom -[#218BFF]-> legacy_proxy : Scrapes metrics
+grafana -[#BF3989]-> prom : Queries metrics
 @enduml
