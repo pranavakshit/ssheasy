@@ -4,14 +4,19 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import `in`.pranavakshit.easyssh.data.AppPreferences
 import `in`.pranavakshit.easyssh.data.AuthMethod
 import `in`.pranavakshit.easyssh.data.ConnectionProfile
 import `in`.pranavakshit.easyssh.data.EnvTag
 import `in`.pranavakshit.easyssh.data.HostKeyVerificationResult
+import `in`.pranavakshit.easyssh.data.KeyManager
 import `in`.pranavakshit.easyssh.data.KnownHostsStore
+import `in`.pranavakshit.easyssh.data.PreferencesManager
 import `in`.pranavakshit.easyssh.data.ProfileManager
+import `in`.pranavakshit.easyssh.data.StoredKeyRecord
 import `in`.pranavakshit.easyssh.security.CryptoManager
 import `in`.pranavakshit.easyssh.services.HandshakeStep
+import `in`.pranavakshit.easyssh.services.KeepAliveService
 import `in`.pranavakshit.easyssh.services.SshService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -19,13 +24,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import net.schmizz.sshj.sftp.RemoteResourceInfo
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val profileManager = ProfileManager(application)
+    private val keyManager = KeyManager(application)
+    private val prefsManager = PreferencesManager(application)
     val knownHosts = KnownHostsStore(application)
     val profiles = profileManager.profilesFlow
+    val keys = keyManager.keysFlow
+    val preferences = prefsManager.flow
 
     val sshService = SshService()
 
@@ -62,6 +72,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var terminalOutputStream: OutputStream? = null
 
+    init {
+        KeepAliveService.onDisconnectRequested = {
+            disconnect()
+        }
+    }
+
+    fun updatePreferences(next: AppPreferences) {
+        prefsManager.update(next)
+    }
+
     fun addProfile(
         name: String,
         host: String,
@@ -69,11 +89,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         username: String,
         authMethod: AuthMethod = AuthMethod.PRIVATE_KEY,
         password: String? = null,
+        keyId: String? = null,
         keyPath: String = "",
         passphrase: String? = null,
         group: String = "",
         envTag: EnvTag = EnvTag.DEV,
-        useSudoForOps: Boolean = false
+        notes: String = "",
+        jumpHostId: String? = null,
+        useSudoForOps: Boolean = false,
+        macAddress: String? = null,
     ) {
         profileManager.addProfile(
             ConnectionProfile(
@@ -82,12 +106,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 port = port,
                 username = username,
                 authMethod = authMethod,
+                keyId = keyId,
                 encryptedPassword = CryptoManager.encrypt(password),
                 keyFilePath = keyPath,
                 encryptedPassphrase = CryptoManager.encrypt(passphrase),
                 group = group,
                 envTag = envTag,
-                useSudoForOps = useSudoForOps
+                notes = notes,
+                jumpHostId = jumpHostId,
+                useSudoForOps = useSudoForOps,
+                macAddress = macAddress,
             )
         )
     }
@@ -105,6 +133,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         profileManager.deleteProfile(id)
     }
 
+    fun generateEd25519Key(name: String) {
+        viewModelScope.launch(Dispatchers.Default) {
+            keyManager.generateEd25519(name)
+        }
+    }
+
+    fun deleteKey(id: String) {
+        keyManager.deleteKey(id)
+    }
+
+    private fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+
+    fun deployPublicKey(key: StoredKeyRecord, target: ConnectionProfile, context: Context, onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val deployer = SshService()
+            val tmpKeyFile = if (target.authMethod == AuthMethod.PRIVATE_KEY && target.keyId != null) {
+                keyManager.writeTempKeyFile(target.keyId)
+            } else null
+            val resolved = if (tmpKeyFile != null) target.copy(keyFilePath = tmpKeyFile.absolutePath) else target
+            try {
+                deployer.connect(
+                    profile = resolved,
+                    context = context,
+                    knownHosts = knownHosts,
+                    onProgress = {},
+                    onHostKeyPrompt = { prompt ->
+                        val deferred = CompletableDeferred<Boolean>()
+                        hostKeyDecision = deferred
+                        _hostKeyPrompt.value = prompt
+                        deferred.await()
+                    },
+                )
+                val pubClean = key.publicKey.trim().replace("\r", "").replace("\n", "")
+                val qp = shellQuote(pubClean)
+                val cmd = "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && (grep -qxF $qp ~/.ssh/authorized_keys || printf '%s\\n' $qp >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys && echo OK"
+                val out = deployer.execCommand(cmd, timeoutSecs = 15)
+                onResult(if (out.contains("OK")) "Public key deployed to ${target.username}@${target.host}" else "Deploy did not confirm OK")
+            } catch (e: Exception) {
+                onResult("Deploy failed: ${e.message}")
+            } finally {
+                deployer.disconnect()
+                tmpKeyFile?.delete()
+            }
+        }
+    }
+
     fun resolveHostKeyPrompt(trust: Boolean) {
         hostKeyDecision?.complete(trust)
         hostKeyDecision = null
@@ -117,9 +191,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _connectionError.value = null
             _isConnecting.value = true
             _handshakeSteps.value = emptyList()
+            val tmpKeyFile: File? = if (profile.authMethod == AuthMethod.PRIVATE_KEY && profile.keyId != null) {
+                keyManager.writeTempKeyFile(profile.keyId)
+            } else null
+            val resolved = if (tmpKeyFile != null) profile.copy(keyFilePath = tmpKeyFile.absolutePath) else profile
             try {
                 val authMs = sshService.connect(
-                    profile = profile,
+                    profile = resolved,
                     context = context,
                     knownHosts = knownHosts,
                     onProgress = { steps -> _handshakeSteps.value = steps },
@@ -134,10 +212,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _activeProfile.value = profile
                 _rttMs.value = authMs
                 _isConnected.value = true
+                runCatching { KeepAliveService.start(context, "${profile.name} (${profile.host})") }
                 loadFiles(".")
                 startTerminalSession()
                 onConnected()
-                // Refresh RTT sample asynchronously
                 val rtt = sshService.measureRttMs()
                 if (rtt > 0) _rttMs.value = rtt
             } catch (e: Exception) {
@@ -146,6 +224,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _activeProfile.value = null
                 _connectionError.value = e.message ?: "Unknown connection error"
             } finally {
+                tmpKeyFile?.delete()
                 _isConnecting.value = false
             }
         }
@@ -228,6 +307,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnect() {
         sshService.disconnect()
+        runCatching { KeepAliveService.stop(getApplication()) }
         _isConnected.value = false
         _activeProfile.value = null
         _rttMs.value = null
@@ -240,9 +320,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun factoryResetLocalData(context: Context) {
         disconnect()
         profileManager.clearAll()
+        keyManager.clearAll()
+        prefsManager.clearAll()
         knownHosts.clearAll()
         CryptoManager.clearKey()
-        val keysDir = java.io.File(context.filesDir, "keys")
+        val keysDir = File(context.filesDir, "keys")
         if (keysDir.exists()) keysDir.deleteRecursively()
     }
 }

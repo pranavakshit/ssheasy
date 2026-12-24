@@ -20,6 +20,7 @@ data class ConnectionProfile(
     val port: Int = 22,
     val username: String,
     val authMethod: AuthMethod = AuthMethod.PRIVATE_KEY,
+    val keyId: String? = null,
     val keyFilePath: String = "",
     // Encrypted via Android Keystore (AES-256-GCM) before persistence
     val encryptedPassword: String = "",
@@ -31,6 +32,7 @@ data class ConnectionProfile(
     val notes: String = "",
     val jumpHostId: String? = null,
     val useSudoForOps: Boolean = false,
+    val macAddress: String? = null,
     val keepXrdpRunning: Boolean = false,
     val lastConnected: Long = 0L,
     val updatedAt: Long = System.currentTimeMillis(),

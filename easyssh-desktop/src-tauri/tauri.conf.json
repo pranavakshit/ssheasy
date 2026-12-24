@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "EasySSH",
+  "version": "1.0.0",
+  "identifier": "in.pranavakshit.easyssh",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../../easyssh-ui run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm --prefix ../../easyssh-ui run build",
+    "frontendDist": "../../easyssh-ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "EasySSH",
+        "width": 1240,
+        "height": 780,
+        "minWidth": 820,
+        "minHeight": 540,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://easyssh.pranavakshit.in wss://easyssh.pranavakshit.in"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
+  }
+}

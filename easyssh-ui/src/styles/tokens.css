@@ -1,0 +1,194 @@
+/* EasySSH Design Tokens — GitHub Dark & Light + ANSI Palettes
+ * Zero external CDN dependencies (Inter + JetBrains Mono bundled via @fontsource).
+ * Respects `System` default via `color-scheme: light dark` and overrides via `<meta name="color-scheme">`.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* Raw GitHub Light palette */
+  --gh-bg-canvas-l: #ffffff;
+  --gh-bg-subtle-l: #f6f8fa;
+  --gh-bg-elevated-l: #eaeef2;
+  --gh-bg-overlay-l: #ffffff;
+  --gh-bg-hover-l: #eaeef2;
+  --gh-bg-active-l: #dfe4ea;
+  --gh-border-l: #d0d7de;
+  --gh-border-muted-l: #e1e6ec;
+  --gh-text-primary-l: #1f2328;
+  --gh-text-secondary-l: #59636e;
+  --gh-text-muted-l: #6e7781;
+  --gh-accent-l: #0969da;
+  --gh-accent-hover-l: #0550ae;
+  --gh-accent-soft-l: rgba(9, 105, 218, 0.12);
+  --gh-success-l: #1a7f37;
+  --gh-success-soft-l: rgba(26, 127, 55, 0.12);
+  --gh-warning-l: #9a6700;
+  --gh-warning-soft-l: rgba(154, 103, 0, 0.12);
+  --gh-danger-l: #cf222e;
+  --gh-danger-soft-l: rgba(207, 34, 46, 0.12);
+  --gh-purple-l: #8250df;
+  --gh-purple-soft-l: rgba(130, 80, 223, 0.12);
+  --gh-scrollbar-thumb-l: #8c959f;
+  --gh-scrollbar-track-l: #f6f8fa;
+  --gh-shadow-l: 0 8px 24px rgba(31, 35, 40, 0.12);
+
+  /* Raw GitHub Dark palette */
+  --gh-bg-canvas-d: #0d1117;
+  --gh-bg-subtle-d: #161b22;
+  --gh-bg-elevated-d: #1c2128;
+  --gh-bg-overlay-d: #21262d;
+  --gh-bg-hover-d: #262c36;
+  --gh-bg-active-d: #2d333b;
+  --gh-border-d: #30363d;
+  --gh-border-muted-d: #21262d;
+  --gh-text-primary-d: #e6edf3;
+  --gh-text-secondary-d: #8b949e;
+  --gh-text-muted-d: #6e7681;
+  --gh-accent-d: #2f81f7;
+  --gh-accent-hover-d: #58a6ff;
+  --gh-accent-soft-d: rgba(47, 129, 247, 0.15);
+  --gh-success-d: #3fb950;
+  --gh-success-soft-d: rgba(63, 185, 80, 0.15);
+  --gh-warning-d: #d29922;
+  --gh-warning-soft-d: rgba(210, 153, 34, 0.15);
+  --gh-danger-d: #f85149;
+  --gh-danger-soft-d: rgba(248, 81, 73, 0.15);
+  --gh-purple-d: #a371f7;
+  --gh-purple-soft-d: rgba(163, 113, 247, 0.15);
+  --gh-scrollbar-thumb-d: #586069;
+  --gh-scrollbar-track-d: #161b22;
+  --gh-shadow-d: 0 12px 32px rgba(0, 0, 0, 0.55);
+
+  /* Fallback defaults (light) */
+  --bg-canvas: var(--gh-bg-canvas-l);
+  --bg-subtle: var(--gh-bg-subtle-l);
+  --bg-elevated: var(--gh-bg-elevated-l);
+  --bg-overlay: var(--gh-bg-overlay-l);
+  --bg-hover: var(--gh-bg-hover-l);
+  --bg-active: var(--gh-bg-active-l);
+  --border: var(--gh-border-l);
+  --border-muted: var(--gh-border-muted-l);
+  --text-primary: var(--gh-text-primary-l);
+  --text-secondary: var(--gh-text-secondary-l);
+  --text-muted: var(--gh-text-muted-l);
+  --accent: var(--gh-accent-l);
+  --accent-hover: var(--gh-accent-hover-l);
+  --accent-soft: var(--gh-accent-soft-l);
+  --success: var(--gh-success-l);
+  --success-soft: var(--gh-success-soft-l);
+  --warning: var(--gh-warning-l);
+  --warning-soft: var(--gh-warning-soft-l);
+  --danger: var(--gh-danger-l);
+  --danger-soft: var(--gh-danger-soft-l);
+  --purple: var(--gh-purple-l);
+  --purple-soft: var(--gh-purple-soft-l);
+  --scrollbar-thumb: var(--gh-scrollbar-thumb-l);
+  --scrollbar-track: var(--gh-scrollbar-track-l);
+  --shadow-modal: var(--gh-shadow-l);
+
+  /* Spacing & radius */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  /* Typography */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'Cascadia Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Native browser UI theming */
+  accent-color: var(--accent);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+
+  @media (prefers-color-scheme: dark) {
+    --bg-canvas: var(--gh-bg-canvas-d);
+    --bg-subtle: var(--gh-bg-subtle-d);
+    --bg-elevated: var(--gh-bg-elevated-d);
+    --bg-overlay: var(--gh-bg-overlay-d);
+    --bg-hover: var(--gh-bg-hover-d);
+    --bg-active: var(--gh-bg-active-d);
+    --border: var(--gh-border-d);
+    --border-muted: var(--gh-border-muted-d);
+    --text-primary: var(--gh-text-primary-d);
+    --text-secondary: var(--gh-text-secondary-d);
+    --text-muted: var(--gh-text-muted-d);
+    --accent: var(--gh-accent-d);
+    --accent-hover: var(--gh-accent-hover-d);
+    --accent-soft: var(--gh-accent-soft-d);
+    --success: var(--gh-success-d);
+    --success-soft: var(--gh-success-soft-d);
+    --warning: var(--gh-warning-d);
+    --warning-soft: var(--gh-warning-soft-d);
+    --danger: var(--gh-danger-d);
+    --danger-soft: var(--gh-danger-soft-d);
+    --purple: var(--gh-purple-d);
+    --purple-soft: var(--gh-purple-soft-d);
+    --scrollbar-thumb: var(--gh-scrollbar-thumb-d);
+    --scrollbar-track: var(--gh-scrollbar-track-d);
+    --shadow-modal: var(--gh-shadow-d);
+  }
+
+  /* Map <meta name="color-scheme"> back to CSS color-scheme so manual override works */
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --bg-canvas: light-dark(var(--gh-bg-canvas-l), var(--gh-bg-canvas-d));
+    --bg-subtle: light-dark(var(--gh-bg-subtle-l), var(--gh-bg-subtle-d));
+    --bg-elevated: light-dark(var(--gh-bg-elevated-l), var(--gh-bg-elevated-d));
+    --bg-overlay: light-dark(var(--gh-bg-overlay-l), var(--gh-bg-overlay-d));
+    --bg-hover: light-dark(var(--gh-bg-hover-l), var(--gh-bg-hover-d));
+    --bg-active: light-dark(var(--gh-bg-active-l), var(--gh-bg-active-d));
+    --border: light-dark(var(--gh-border-l), var(--gh-border-d));
+    --border-muted: light-dark(var(--gh-border-muted-l), var(--gh-border-muted-d));
+    --text-primary: light-dark(var(--gh-text-primary-l), var(--gh-text-primary-d));
+    --text-secondary: light-dark(var(--gh-text-secondary-l), var(--gh-text-secondary-d));
+    --text-muted: light-dark(var(--gh-text-muted-l), var(--gh-text-muted-d));
+    --accent: light-dark(var(--gh-accent-l), var(--gh-accent-d));
+    --accent-hover: light-dark(var(--gh-accent-hover-l), var(--gh-accent-hover-d));
+    --accent-soft: light-dark(var(--gh-accent-soft-l), var(--gh-accent-soft-d));
+    --success: light-dark(var(--gh-success-l), var(--gh-success-d));
+    --success-soft: light-dark(var(--gh-success-soft-l), var(--gh-success-soft-d));
+    --warning: light-dark(var(--gh-warning-l), var(--gh-warning-d));
+    --warning-soft: light-dark(var(--gh-warning-soft-l), var(--gh-warning-soft-d));
+    --danger: light-dark(var(--gh-danger-l), var(--gh-danger-d));
+    --danger-soft: light-dark(var(--gh-danger-soft-l), var(--gh-danger-soft-d));
+    --purple: light-dark(var(--gh-purple-l), var(--gh-purple-d));
+    --purple-soft: light-dark(var(--gh-purple-soft-l), var(--gh-purple-soft-d));
+    --scrollbar-thumb: light-dark(var(--gh-scrollbar-thumb-l), var(--gh-scrollbar-thumb-d));
+    --scrollbar-track: light-dark(var(--gh-scrollbar-track-l), var(--gh-scrollbar-track-d));
+    --shadow-modal: light-dark(var(--gh-shadow-l), var(--gh-shadow-d));
+  }
+}
+
+/* Fallback for older WebKit/Blink engines without scrollbar-color */
+@supports not (scrollbar-color: auto) {
+  * {
+    scrollbar-width: auto;
+  }
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+  }
+  *::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
