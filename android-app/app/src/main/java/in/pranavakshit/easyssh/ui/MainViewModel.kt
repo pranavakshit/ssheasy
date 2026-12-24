@@ -366,4 +366,124 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val keysDir = File(context.filesDir, "keys")
         if (keysDir.exists()) keysDir.deleteRecursively()
     }
+
+    fun exportVaultPayloadJson(): String {
+        val gson = com.google.gson.Gson()
+        val secrets = mutableMapOf<String, Map<String, String?>>()
+        val profilesOut = profiles.value.map { p ->
+            val pwd = if (p.encryptedPassword.isNotEmpty()) runCatching { CryptoManager.decrypt(p.encryptedPassword) }.getOrNull() else null
+            val pass = if (p.encryptedPassphrase.isNotEmpty()) runCatching { CryptoManager.decrypt(p.encryptedPassphrase) }.getOrNull() else null
+            if (!pwd.isNullOrEmpty() || !pass.isNullOrEmpty()) {
+                secrets[p.id] = mapOf("password" to pwd, "passphrase" to pass)
+            }
+            mapOf(
+                "id" to p.id,
+                "name" to p.name,
+                "host" to p.host,
+                "port" to p.port,
+                "username" to p.username,
+                "authMethod" to if (p.authMethod == AuthMethod.PASSWORD) "password" else "private_key",
+                "group" to p.group,
+                "envTag" to p.envTag.name.lowercase(),
+                "notes" to p.notes,
+                "jumpHostId" to p.jumpHostId,
+                "useSudoForOps" to p.useSudoForOps,
+                "keyId" to p.keyId,
+                "privateKeyPath" to p.keyFilePath,
+                "macAddress" to p.macAddress,
+                "keepXrdpRunning" to p.keepXrdpRunning,
+                "lastConnected" to if (p.lastConnected > 0L) java.time.Instant.ofEpochMilli(p.lastConnected).toString() else null,
+                "updatedAt" to java.time.Instant.ofEpochMilli(p.updatedAt).toString(),
+                "deleted" to p.deleted,
+            )
+        }
+        val keysOut = keys.value.map { k ->
+            val pem = if (k.encryptedPrivatePem.isNotEmpty()) runCatching { CryptoManager.decrypt(k.encryptedPrivatePem) }.getOrDefault("") else ""
+            val pass = if (k.encryptedPassphrase.isNotEmpty()) runCatching { CryptoManager.decrypt(k.encryptedPassphrase) }.getOrNull() else null
+            mapOf(
+                "id" to k.id,
+                "name" to k.name,
+                "keyType" to k.keyType,
+                "privatePem" to pem,
+                "publicKey" to k.publicKey,
+                "passphrase" to pass,
+                "fingerprint" to k.fingerprint,
+                "warning" to k.warning,
+                "updatedAt" to java.time.Instant.ofEpochMilli(k.updatedAt).toString(),
+                "deleted" to false,
+            )
+        }
+        return gson.toJson(
+            mapOf(
+                "schemaVersion" to 1,
+                "exportedAt" to java.time.Instant.now().toString(),
+                "profiles" to profilesOut,
+                "secrets" to secrets,
+                "keys" to keysOut,
+            )
+        )
+    }
+
+    fun mergeVaultPayloadJson(rawJson: String): Int {
+        val gson = com.google.gson.Gson()
+        val root = gson.fromJson(rawJson, com.google.gson.JsonObject::class.java)
+            ?: throw IllegalArgumentException("Invalid vault JSON")
+        val secretsObj = root.getAsJsonObject("secrets")
+        val existingIds = profiles.value.map { it.id }.toSet()
+        var merged = 0
+
+        root.getAsJsonArray("profiles")?.forEach { elem ->
+            val o = elem.asJsonObject
+            val id = o.get("id")?.asString ?: return@forEach
+            val deleted = o.get("deleted")?.asBoolean == true
+            if (deleted) {
+                profileManager.deleteProfile(id)
+                return@forEach
+            }
+            val sec = secretsObj?.getAsJsonObject(id)
+            val pwd = sec?.get("password")?.takeUnless { it.isJsonNull }?.asString
+            val pass = sec?.get("passphrase")?.takeUnless { it.isJsonNull }?.asString
+            val auth = if (o.get("authMethod")?.asString == "password") AuthMethod.PASSWORD else AuthMethod.PRIVATE_KEY
+            val env = when (o.get("envTag")?.asString?.lowercase()) {
+                "prod" -> EnvTag.PROD
+                "staging" -> EnvTag.STAGING
+                else -> EnvTag.DEV
+            }
+            val profile = ConnectionProfile(
+                id = id,
+                name = o.get("name")?.asString ?: "Host",
+                host = o.get("host")?.asString ?: return@forEach,
+                port = o.get("port")?.asInt ?: 22,
+                username = o.get("username")?.asString ?: "root",
+                authMethod = auth,
+                keyId = o.get("keyId")?.takeUnless { it.isJsonNull }?.asString,
+                keyFilePath = o.get("privateKeyPath")?.takeUnless { it.isJsonNull }?.asString ?: "",
+                encryptedPassword = if (!pwd.isNullOrEmpty()) CryptoManager.encrypt(pwd) else "",
+                encryptedPassphrase = if (!pass.isNullOrEmpty()) CryptoManager.encrypt(pass) else "",
+                group = o.get("group")?.takeUnless { it.isJsonNull }?.asString ?: "",
+                envTag = env,
+                notes = o.get("notes")?.takeUnless { it.isJsonNull }?.asString ?: "",
+                jumpHostId = o.get("jumpHostId")?.takeUnless { it.isJsonNull }?.asString,
+                useSudoForOps = o.get("useSudoForOps")?.asBoolean ?: false,
+                macAddress = o.get("macAddress")?.takeUnless { it.isJsonNull }?.asString,
+                keepXrdpRunning = o.get("keepXrdpRunning")?.asBoolean ?: false,
+            )
+            if (id in existingIds) profileManager.updateProfile(profile) else profileManager.addProfile(profile)
+            merged++
+        }
+
+        val existingKeyIds = keys.value.map { it.id }.toSet()
+        root.getAsJsonArray("keys")?.forEach { elem ->
+            val o = elem.asJsonObject
+            val id = o.get("id")?.asString ?: return@forEach
+            val pem = o.get("privatePem")?.takeUnless { it.isJsonNull }?.asString.orEmpty()
+            if (pem.isEmpty() || id in existingKeyIds) return@forEach
+            val name = o.get("name")?.asString ?: "Imported Key"
+            val pub = o.get("publicKey")?.takeUnless { it.isJsonNull }?.asString.orEmpty()
+            val pass = o.get("passphrase")?.takeUnless { it.isJsonNull }?.asString
+            keyManager.importKey(name, pem, pub, pass)
+            merged++
+        }
+        return merged
+    }
 }

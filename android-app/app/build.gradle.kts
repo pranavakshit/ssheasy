@@ -1,7 +1,16 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     id("org.jetbrains.kotlin.plugin.parcelize")
+}
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -12,10 +21,22 @@ android {
         applicationId = "in.pranavakshit.easyssh"
         minSdk = 23
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (keystorePropsFile.exists() || !System.getenv("EASYSSH_KEYSTORE_PATH").isNullOrBlank()) {
+            create("release") {
+                val path = System.getenv("EASYSSH_KEYSTORE_PATH") ?: keystoreProps.getProperty("storeFile")
+                storeFile = rootProject.file(path)
+                storePassword = System.getenv("EASYSSH_KEYSTORE_PASSWORD") ?: keystoreProps.getProperty("storePassword")
+                keyAlias = System.getenv("EASYSSH_KEY_ALIAS") ?: keystoreProps.getProperty("keyAlias")
+                keyPassword = System.getenv("EASYSSH_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword")
+            }
+        }
     }
 
     // Build separate 32-bit (armeabi-v7a) and 64-bit (arm64-v8a) APKs
@@ -30,8 +51,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
