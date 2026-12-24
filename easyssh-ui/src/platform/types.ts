@@ -96,6 +96,33 @@ export interface TestConnectResult {
   hostKeyPrompt?: HostKeyPrompt;
 }
 
+export interface OpenSessionResult {
+  success: boolean;
+  sessionId?: string | null;
+  profileId: string;
+  rttMs?: number | null;
+  steps: HandshakeProgress[];
+  error?: string | null;
+  hostKeyPrompt?: HostKeyPrompt | null;
+}
+
+export interface DiagnosticsResult {
+  host: string;
+  port: number;
+  tcpReachable: boolean;
+  latencyMs?: number | null;
+  sshBanner?: string | null;
+  error?: string | null;
+}
+
+export interface TerminalTabSession {
+  sessionId: string;
+  profile: ConnectionProfile;
+  rttMs?: number | null;
+  connected: boolean;
+  exitReason?: string;
+}
+
 export type NavSection =
   | 'hosts'
   | 'terminal'

@@ -35,6 +35,7 @@ import `in`.pranavakshit.easyssh.ui.screens.KeysScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfileEditorScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfilesScreen
 import `in`.pranavakshit.easyssh.ui.screens.SettingsScreen
+import `in`.pranavakshit.easyssh.ui.screens.TerminalScreen
 import `in`.pranavakshit.easyssh.ui.theme.EasySSHTheme
 import java.io.File
 import java.io.FileOutputStream
@@ -197,53 +198,6 @@ fun ConnectedScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                 TerminalScreen(viewModel = viewModel, onDisconnect = onDisconnect)
             } else {
                 ExplorerScreen(viewModel = viewModel, onDisconnect = onDisconnect)
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun TerminalScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
-    val terminalOutput by viewModel.terminalOutput.collectAsState()
-    var command by remember { mutableStateOf("") }
-    val scrollState = rememberScrollState()
-    LaunchedEffect(terminalOutput) {
-        scrollState.animateScrollTo(scrollState.maxValue)
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Terminal") },
-                actions = {
-                    Button(onClick = onDisconnect) { Text("Disconnect") }
-                },
-            )
-        },
-    ) { padding ->
-        Column(modifier = Modifier.padding(padding).fillMaxSize()) {
-            Text(
-                text = terminalOutput,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(scrollState)
-                    .padding(8.dp),
-                style = TextStyle(fontFamily = FontFamily.Monospace),
-            )
-            Row(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = command,
-                    onValueChange = { command = it },
-                    modifier = Modifier.weight(1f),
-                    placeholder = { Text("Enter command") },
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Button(onClick = {
-                    viewModel.sendTerminalCommand(command)
-                    command = ""
-                }) { Text("Send") }
             }
         }
     }

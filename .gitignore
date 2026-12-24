@@ -6,6 +6,7 @@ key/
 target/
 easyssh-ui/node_modules/
 easyssh-ui/dist/
+*.tsbuildinfo
 easyssh-desktop/src-tauri/target/
 .env
 *.db

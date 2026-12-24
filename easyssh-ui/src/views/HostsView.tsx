@@ -10,9 +10,11 @@ import {
   Pencil,
   Plug,
   Plus,
+  Power,
   Search,
   Server,
   ShieldAlert,
+  Stethoscope,
   Trash2,
   XCircle,
 } from 'lucide-react';
@@ -21,9 +23,10 @@ import { Modal } from '../components/Modal';
 import type {
   AuthMethod,
   ConnectionProfile,
+  DiagnosticsResult,
   EnvTag,
+  OpenSessionResult,
   StoredKeySummary,
-  TestConnectResult,
 } from '../platform/types';
 import { getTransport } from '../platform/transport';
 
@@ -31,6 +34,7 @@ interface HostsViewProps {
   profiles: ConnectionProfile[];
   keys: StoredKeySummary[];
   onRefresh: () => Promise<void>;
+  onOpenTerminal: (profile: ConnectionProfile, trustHostKey?: boolean) => Promise<OpenSessionResult>;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -59,7 +63,7 @@ function blankProfile(): ConnectionProfile {
   };
 }
 
-export function HostsView({ profiles, keys, onRefresh, onToast }: HostsViewProps) {
+export function HostsView({ profiles, keys, onRefresh, onOpenTerminal, onToast }: HostsViewProps) {
   const transport = getTransport();
   const [search, setSearch] = useState('');
   const [groupFilter, setGroupFilter] = useState<string>('ALL');
@@ -78,8 +82,12 @@ export function HostsView({ profiles, keys, onRefresh, onToast }: HostsViewProps
   const [deleteConfirmName, setDeleteConfirmName] = useState('');
 
   const [connectTarget, setConnectTarget] = useState<ConnectionProfile | null>(null);
-  const [connectResult, setConnectResult] = useState<TestConnectResult | null>(null);
+  const [connectResult, setConnectResult] = useState<OpenSessionResult | null>(null);
   const [connecting, setConnecting] = useState(false);
+
+  const [diagTarget, setDiagTarget] = useState<ConnectionProfile | null>(null);
+  const [diagResult, setDiagResult] = useState<DiagnosticsResult | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -216,20 +224,40 @@ export function HostsView({ profiles, keys, onRefresh, onToast }: HostsViewProps
     setConnecting(true);
     if (!trustHostKey) setConnectResult(null);
     try {
-      const res = await transport.testConnect(profile.id, trustHostKey);
+      const res = await onOpenTerminal(profile, trustHostKey);
       setConnectResult(res);
       if (res.success) {
-        await onRefresh();
-        onToast(`Connected to ${profile.name} (${res.rttMs ?? 0} ms).`, 'success');
+        setConnectTarget(null);
+        setConnectResult(null);
       }
     } catch (err) {
       setConnectResult({
         success: false,
+        profileId: profile.id,
         steps: [],
         error: String(err),
       });
     } finally {
       setConnecting(false);
+    }
+  };
+
+  const runDiagnostics = async (profile: ConnectionProfile) => {
+    setDiagTarget(profile);
+    setDiagBusy(true);
+    setDiagResult(null);
+    try {
+      const res = await transport.diagnoseHost(profile.host, profile.port);
+      setDiagResult(res);
+    } catch (err) {
+      setDiagResult({
+        host: profile.host,
+        port: profile.port,
+        tcpReachable: false,
+        error: String(err),
+      });
+    } finally {
+      setDiagBusy(false);
     }
   };
 
@@ -405,6 +433,33 @@ export function HostsView({ profiles, keys, onRefresh, onToast }: HostsViewProps
                   <Plug size={13} />
                   Connect
                 </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title="Zero-auth TCP / SSH banner diagnostics"
+                  onClick={() => runDiagnostics(p)}
+                >
+                  <Stethoscope size={13} />
+                  Diagnose
+                </button>
+                {p.macAddress && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title={`Send Wake-on-LAN to ${p.macAddress}`}
+                    onClick={async () => {
+                      try {
+                        const msg = await transport.sendWol(p.macAddress!);
+                        onToast(msg, 'success');
+                      } catch (err) {
+                        onToast(String(err), 'error');
+                      }
+                    }}
+                  >
+                    <Power size={13} />
+                    WoL
+                  </button>
+                )}
                 <span style={{ fontSize: 11.5, color: 'var(--text-muted)', marginLeft: 'auto' }}>
                   {p.lastConnected ? `Last: ${new Date(p.lastConnected).toLocaleDateString()}` : 'Never connected'}
                 </span>
@@ -821,13 +876,53 @@ export function HostsView({ profiles, keys, onRefresh, onToast }: HostsViewProps
               <div className="alert alert-success">
                 <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
                 <span>
-                  Handshake &amp; host key verification succeeded!
-                  {connectResult.rttMs != null ? ` Latency: ${connectResult.rttMs} ms.` : ''} Interactive PTY tabs
-                  unlock in Phase 2.
+                  PTY session opened!
+                  {connectResult.rttMs != null ? ` Latency: ${connectResult.rttMs} ms.` : ''}
                 </span>
               </div>
             )}
           </>
+        )}
+      </Modal>
+
+      {/* Zero-Auth Connection Diagnostics Modal */}
+      <Modal
+        open={Boolean(diagTarget)}
+        title={diagTarget ? `Diagnostics — ${diagTarget.name}` : 'Diagnostics'}
+        onClose={() => {
+          setDiagTarget(null);
+          setDiagResult(null);
+        }}
+        footer={
+          <button type="button" className="btn" onClick={() => setDiagTarget(null)}>
+            Close
+          </button>
+        }
+      >
+        {diagBusy && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Loader2 size={16} className="spin" />
+            <span>Probing TCP socket &amp; SSH banner (zero auth attempts — Fail2Ban safe)...</span>
+          </div>
+        )}
+        {diagResult && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className={`alert ${diagResult.tcpReachable ? 'alert-success' : 'alert-danger'}`}>
+              {diagResult.tcpReachable ? <CheckCircle2 size={16} /> : <XCircle size={16} />}
+              <span>
+                {diagResult.host}:{diagResult.port} —{' '}
+                {diagResult.tcpReachable
+                  ? `Reachable (${diagResult.latencyMs ?? 0} ms)`
+                  : diagResult.error || 'Unreachable'}
+              </span>
+            </div>
+            {diagResult.sshBanner && (
+              <div className="field">
+                <label>SSH Server Banner</label>
+                <div className="input mono">{diagResult.sshBanner}</div>
+              </div>
+            )}
+          </div>
         )}
       </Modal>
     </div>

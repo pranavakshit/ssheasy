@@ -33,7 +33,7 @@ pub struct TestConnectResult {
     pub host_key_prompt: Option<HostKeyPrompt>,
 }
 
-struct TofuHandler {
+pub(crate) struct TofuHandler {
     host: String,
     port: u16,
     store: Arc<AppStore>,
@@ -121,7 +121,7 @@ pub fn generate_ed25519(comment: &str, passphrase: Option<&str>) -> Result<(Stri
     Ok((private_pem, public_key))
 }
 
-async fn open_authenticated_session(
+pub(crate) async fn open_authenticated_session(
     store: Arc<AppStore>,
     profile: &ConnectionProfile,
     password_opt: Option<String>,

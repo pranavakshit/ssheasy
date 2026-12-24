@@ -18,6 +18,8 @@ import `in`.pranavakshit.easyssh.security.CryptoManager
 import `in`.pranavakshit.easyssh.services.HandshakeStep
 import `in`.pranavakshit.easyssh.services.KeepAliveService
 import `in`.pranavakshit.easyssh.services.SshService
+import `in`.pranavakshit.easyssh.terminal.AnsiParser
+import `in`.pranavakshit.easyssh.terminal.TerminalBuffer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,8 +69,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _files = MutableStateFlow<List<RemoteResourceInfo>>(emptyList())
     val files = _files.asStateFlow()
 
-    private val _terminalOutput = MutableStateFlow("")
-    val terminalOutput = _terminalOutput.asStateFlow()
+    val terminalBuffer = TerminalBuffer(80, 24, 5000)
+    private val ansiParser = AnsiParser(terminalBuffer)
+
+    private val _terminalVersion = MutableStateFlow(0L)
+    val terminalVersion = _terminalVersion.asStateFlow()
 
     private var terminalOutputStream: OutputStream? = null
 
@@ -235,8 +240,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun startTerminalSession() {
+        terminalBuffer.clearAll()
+        _terminalVersion.value += 1
         viewModelScope.launch {
-            val streams = sshService.startTerminal()
+            val streams = sshService.startTerminal(terminalBuffer.cols, terminalBuffer.rows)
             if (streams != null) {
                 val (inputStream, outputStream) = streams
                 terminalOutputStream = outputStream
@@ -245,17 +252,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun resizeTerminal(cols: Int, rows: Int) {
+        terminalBuffer.resize(cols, rows)
+        _terminalVersion.value += 1
+        viewModelScope.launch(Dispatchers.IO) {
+            sshService.resizeTerminal(cols, rows)
+        }
+    }
+
     private fun readTerminalOutput(inputStream: InputStream) {
         viewModelScope.launch(Dispatchers.IO) {
-            val ansiRegex = Regex("\u001B\\[[;\\d]*[ -/]*[@-~]")
             try {
-                val buffer = ByteArray(4096)
+                val buffer = ByteArray(8192)
                 var bytesRead: Int
+                var lastEmit = 0L
                 while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                     val text = String(buffer, 0, bytesRead, Charsets.UTF_8)
-                    val cleanText = text.replace(ansiRegex, "")
-                    val currentText = _terminalOutput.value + cleanText
-                    _terminalOutput.value = if (currentText.length > 50000) currentText.takeLast(50000) else currentText
+                    ansiParser.feed(text)
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmit >= 16L) {
+                        _terminalVersion.value += 1
+                        lastEmit = now
+                    }
+                    if (inputStream.available() == 0) {
+                        _terminalVersion.value += 1
+                        lastEmit = now
+                    }
                 }
             } catch (_: Exception) {
             }
@@ -313,7 +335,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _rttMs.value = null
         _handshakeSteps.value = emptyList()
         _files.value = emptyList()
-        _terminalOutput.value = ""
+        terminalBuffer.clearAll()
+        _terminalVersion.value += 1
         terminalOutputStream = null
     }
 

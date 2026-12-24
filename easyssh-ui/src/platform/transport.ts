@@ -6,7 +6,9 @@ import {
 import type {
   AppPreferences,
   ConnectionProfile,
+  DiagnosticsResult,
   KnownHostEntry,
+  OpenSessionResult,
   ProfileDraft,
   StoredKeyBlob,
   StoredKeySummary,
@@ -31,7 +33,15 @@ export interface EasySshTransport {
   savePreferences(prefs: AppPreferences): Promise<AppPreferences>;
   setWindowTheme(mode: ThemeMode): Promise<void>;
   testConnect(profileId: string, trustHostKey?: boolean): Promise<TestConnectResult>;
-  pickLocalFile?(title: string): Promise<string | null>;
+  openSession(profileId: string, cols: number, rows: number, trustHostKey?: boolean): Promise<OpenSessionResult>;
+  terminalWrite(sessionId: string, data: string): Promise<void>;
+  terminalResize(sessionId: string, cols: number, rows: number): Promise<void>;
+  closeSession(sessionId: string): Promise<void>;
+  onTerminalData(cb: (sessionId: string, data: string) => void): Promise<() => void>;
+  onTerminalExit(cb: (sessionId: string, reason: string) => void): Promise<() => void>;
+  diagnoseHost(host: string, port: number): Promise<DiagnosticsResult>;
+  sendWol(macAddress: string, broadcastIp?: string): Promise<string>;
+  saveTranscript(filename: string, content: string): Promise<string>;
 }
 
 interface TauriInternals {
@@ -61,21 +71,11 @@ function createTauriTransport(): EasySshTransport {
     generateEd25519Key: (name, passphrase) =>
       invoke('generate_ed25519_key', { name, passphrase: passphrase || null }),
     importKey: (name, privatePem, publicKey, passphrase) =>
-      invoke('import_key', {
-        name,
-        privatePem,
-        publicKey,
-        passphrase: passphrase || null,
-      }),
+      invoke('import_key', { name, privatePem, publicKey, passphrase: passphrase || null }),
     deleteKey: (id) => invoke('delete_key', { id }),
     deployPublicKey: (keyId, profileId, passwordOverride) =>
-      invoke('deploy_public_key', {
-        keyId,
-        profileId,
-        passwordOverride: passwordOverride || null,
-      }),
-    importSshConfig: (rawText) =>
-      invoke('import_ssh_config', { rawText: rawText ?? null }),
+      invoke('deploy_public_key', { keyId, profileId, passwordOverride: passwordOverride || null }),
+    importSshConfig: (rawText) => invoke('import_ssh_config', { rawText: rawText ?? null }),
     listKnownHosts: () => invoke('list_known_hosts'),
     removeKnownHost: (hostKeyId) => invoke('remove_known_host', { hostKeyId }),
     getPreferences: () => invoke('get_preferences'),
@@ -83,13 +83,30 @@ function createTauriTransport(): EasySshTransport {
     setWindowTheme: (mode) => invoke('set_window_theme', { mode }),
     testConnect: (profileId, trustHostKey = false) =>
       invoke('test_connect', { profileId, trustHostKey }),
+    openSession: (profileId, cols, rows, trustHostKey = false) =>
+      invoke('open_session', { profileId, cols, rows, trustHostKey }),
+    terminalWrite: (sessionId, data) => invoke('terminal_write', { sessionId, data }),
+    terminalResize: (sessionId, cols, rows) => invoke('terminal_resize', { sessionId, cols, rows }),
+    closeSession: (sessionId) => invoke('close_session', { sessionId }),
+    onTerminalData: async (cb) => {
+      const { listen } = await import('@tauri-apps/api/event');
+      return listen<{ sessionId: string; data: string }>('terminal-data', (ev) => {
+        cb(ev.payload.sessionId, ev.payload.data);
+      });
+    },
+    onTerminalExit: async (cb) => {
+      const { listen } = await import('@tauri-apps/api/event');
+      return listen<{ sessionId: string; reason: string }>('terminal-exit', (ev) => {
+        cb(ev.payload.sessionId, ev.payload.reason);
+      });
+    },
+    diagnoseHost: (host, port) => invoke('diagnose_host', { host, port }),
+    sendWol: (macAddress, broadcastIp) =>
+      invoke('send_wol', { macAddress, broadcastIp: broadcastIp || null }),
+    saveTranscript: (filename, content) => invoke('save_transcript', { filename, content }),
   };
 }
 
-/**
- * Pure client-side SSH config parser matching `easyssh-core::parsers::parse_ssh_config`
- * for the Web app when importing a user-picked `~/.ssh/config` file locally.
- */
 function parseSshConfigLocal(raw: string): ConnectionProfile[] {
   const results: ConnectionProfile[] = [];
   let current: Partial<ConnectionProfile> | null = null;
@@ -103,7 +120,7 @@ function parseSshConfigLocal(raw: string): ConnectionProfile[] {
         host: current.host,
         port: current.port ?? 22,
         username: current.username || 'root',
-        authMethod: current.privateKeyPath ? 'private_key' : 'private_key',
+        authMethod: 'private_key',
         group: 'Imported',
         envTag: 'dev',
         notes: 'Imported from SSH config',
@@ -153,10 +170,6 @@ const DEFAULT_PREFS: AppPreferences = {
   flagSecureEnabled: true,
 };
 
-/**
- * Web runtime transport (strictly in-memory vault for keys/secrets; zero Web Storage egress!).
- * Connects to authenticated `easyssh-server` `/v1/*` and `/ws/ssh` relay once Phase 7 is live.
- */
 function createWebTransport(): EasySshTransport {
   const profiles = new Map<string, ConnectionProfile>();
   const keys = new Map<string, StoredKeyBlob & { fingerprint: string; warning?: string }>();
@@ -177,7 +190,6 @@ function createWebTransport(): EasySshTransport {
         updatedAt: new Date().toISOString(),
         deleted: false,
       };
-      // Passwords/passphrases are held strictly in volatile memory on Web (never written to localStorage).
       profiles.set(saved.id, saved);
       return saved;
     },
@@ -256,7 +268,7 @@ function createWebTransport(): EasySshTransport {
       keys.delete(id);
     },
     async deployPublicKey() {
-      throw new Error('Live SSH relay connects when easyssh-server is deployed (Phase 7). Copy the public key manually or use EasySSH Desktop.');
+      throw new Error('Live SSH relay connects once easyssh-server is deployed (Phase 7).');
     },
     async importSshConfig(rawText) {
       if (!rawText) return [];
@@ -277,9 +289,7 @@ function createWebTransport(): EasySshTransport {
       prefs = { ...next };
       return { ...prefs };
     },
-    async setWindowTheme() {
-      // handled via <meta name="color-scheme"> in browser
-    },
+    async setWindowTheme() {},
     async testConnect(profileId) {
       const p = profiles.get(profileId);
       return {
@@ -288,10 +298,51 @@ function createWebTransport(): EasySshTransport {
           { step: 1, totalSteps: 4, label: `Relay handshake (${p?.host ?? 'host'}:${p?.port ?? 22})`, state: 'error' },
           { step: 2, totalSteps: 4, label: 'Verify host key (TOFU)', state: 'pending' },
           { step: 3, totalSteps: 4, label: 'Authenticate session', state: 'pending' },
-          { step: 4, totalSteps: 4, label: 'Open SFTP & PTY subsystem', state: 'pending' },
+          { step: 4, totalSteps: 4, label: 'Allocate xterm-256color PTY', state: 'pending' },
         ],
-        error: 'Web SSH relay (/ws/ssh) will go live in Phase 7 on easyssh.pranavakshit.in. Use EasySSH Desktop for direct TCP SSH today.',
+        error: 'Web SSH relay (/ws/ssh) goes live in Phase 7 on easyssh.pranavakshit.in.',
       };
+    },
+    async openSession(profileId) {
+      const p = profiles.get(profileId);
+      return {
+        success: false,
+        profileId,
+        steps: [
+          { step: 1, totalSteps: 4, label: `Relay handshake (${p?.host ?? 'host'}:${p?.port ?? 22})`, state: 'error' },
+        ],
+        error: 'Web SSH relay (/ws/ssh) goes live in Phase 7 on easyssh.pranavakshit.in.',
+      };
+    },
+    async terminalWrite() {},
+    async terminalResize() {},
+    async closeSession() {},
+    async onTerminalData() {
+      return () => {};
+    },
+    async onTerminalExit() {
+      return () => {};
+    },
+    async diagnoseHost(host, port) {
+      return {
+        host,
+        port,
+        tcpReachable: false,
+        error: 'Direct TCP diagnostics require EasySSH Desktop or the Phase 7 relay.',
+      };
+    },
+    async sendWol() {
+      throw new Error('Wake-on-LAN requires local UDP broadcast (use EasySSH Desktop or Android).');
+    },
+    async saveTranscript(filename, content) {
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      return filename;
     },
   };
 }

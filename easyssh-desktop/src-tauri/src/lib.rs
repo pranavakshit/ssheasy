@@ -1,15 +1,18 @@
 mod dpapi;
+mod session;
 mod ssh;
 mod store;
 
 use easyssh_core::models::{AppPreferences, ConnectionProfile, KnownHostEntry, ThemeMode};
 use easyssh_core::parsers::parse_ssh_config;
+use session::{DiagnosticsResult, OpenSessionResult, SessionManager};
 use std::sync::Arc;
 use store::{AppStore, ProfileDraft, StoredKeySummary};
-use tauri::{Manager, State, Theme};
+use tauri::{AppHandle, Manager, State, Theme};
 
 struct AppState {
     store: Arc<AppStore>,
+    sessions: Arc<SessionManager>,
 }
 
 #[tauri::command]
@@ -138,10 +141,65 @@ async fn test_connect(
     Ok(ssh::test_connect(state.store.clone(), &profile_id, trust_host_key).await)
 }
 
+#[tauri::command]
+async fn open_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    trust_host_key: bool,
+    cols: u32,
+    rows: u32,
+) -> Result<OpenSessionResult, String> {
+    Ok(state
+        .sessions
+        .open_session(app, state.store.clone(), &profile_id, trust_host_key, cols, rows)
+        .await)
+}
+
+#[tauri::command]
+async fn terminal_write(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    state.sessions.write(&session_id, data).await
+}
+
+#[tauri::command]
+async fn terminal_resize(
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    state.sessions.resize(&session_id, cols, rows).await
+}
+
+#[tauri::command]
+async fn close_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    state.sessions.close(&session_id).await
+}
+
+#[tauri::command]
+async fn diagnose_host(host: String, port: u16) -> Result<DiagnosticsResult, String> {
+    Ok(session::diagnose_host(&host, port).await)
+}
+
+#[tauri::command]
+fn send_wol(mac_address: String, broadcast_ip: Option<String>) -> Result<String, String> {
+    session::send_wol(&mac_address, broadcast_ip.as_deref())
+}
+
+#[tauri::command]
+fn save_transcript(filename: String, content: String) -> Result<String, String> {
+    session::save_transcript(&filename, &content)
+}
+
 pub fn run() {
     let store = Arc::new(AppStore::load().expect("failed to initialize EasySSH local store"));
+    let sessions = Arc::new(SessionManager::default());
     tauri::Builder::default()
-        .manage(AppState { store })
+        .manage(AppState { store, sessions })
         .invoke_handler(tauri::generate_handler![
             list_profiles,
             save_profile,
@@ -158,6 +216,13 @@ pub fn run() {
             save_preferences,
             set_window_theme,
             test_connect,
+            open_session,
+            terminal_write,
+            terminal_resize,
+            close_session,
+            diagnose_host,
+            send_wol,
+            save_transcript,
         ])
         .run(tauri::generate_context!())
         .expect("error while running EasySSH desktop application");

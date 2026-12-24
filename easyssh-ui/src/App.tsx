@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Box,
@@ -20,12 +20,15 @@ import type {
   ConnectionProfile,
   KnownHostEntry,
   NavSection,
+  OpenSessionResult,
   StoredKeySummary,
+  TerminalTabSession,
   ThemeMode,
 } from './platform/types';
 import { HostsView } from './views/HostsView';
 import { KeysView } from './views/KeysView';
 import { SettingsView } from './views/SettingsView';
+import { TerminalView } from './views/TerminalView';
 
 const DEFAULT_PREFS: AppPreferences = {
   themeMode: getStoredTheme(),
@@ -45,11 +48,6 @@ interface Toast {
 }
 
 const PHASE_COPY: Partial<Record<NavSection, { title: string; phase: string; desc: string }>> = {
-  terminal: {
-    title: 'Terminal',
-    phase: 'Phase 2',
-    desc: 'Native xterm-256color PTY tabs, Split View, search (Ctrl+Shift+F), broadcast input, diagnostics, and Wake-on-LAN.',
-  },
   sftp: {
     title: 'SFTP File Explorer',
     phase: 'Phase 3',
@@ -92,6 +90,11 @@ export function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [, setThemeTick] = useState(0);
 
+  const [tabs, setTabs] = useState<TerminalTabSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const writersRef = useRef<Map<string, (data: string) => void>>(new Map());
+  const pendingBufRef = useRef<Map<string, string[]>>(new Map());
+
   const pushToast = useCallback((message: string, kind: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev.slice(-3), { id, message, kind }]);
@@ -115,8 +118,92 @@ export function App() {
 
   useEffect(() => {
     refresh().catch((e) => pushToast(String(e), 'error'));
-    return subscribeThemeChanges(() => setThemeTick((t) => t + 1));
-  }, [refresh, pushToast]);
+    const unsubTheme = subscribeThemeChanges(() => setThemeTick((t) => t + 1));
+
+    let unData: (() => void) | null = null;
+    let unExit: (() => void) | null = null;
+
+    transport
+      .onTerminalData((sessionId, data) => {
+        const writer = writersRef.current.get(sessionId);
+        if (writer) {
+          writer(data);
+        } else {
+          const buf = pendingBufRef.current.get(sessionId) ?? [];
+          buf.push(data);
+          pendingBufRef.current.set(sessionId, buf);
+        }
+      })
+      .then((fn) => {
+        unData = fn;
+      });
+
+    transport
+      .onTerminalExit((sessionId, reason) => {
+        setTabs((prev) =>
+          prev.map((t) => (t.sessionId === sessionId ? { ...t, connected: false, exitReason: reason } : t)),
+        );
+      })
+      .then((fn) => {
+        unExit = fn;
+      });
+
+    return () => {
+      unsubTheme();
+      unData?.();
+      unExit?.();
+    };
+  }, [refresh, pushToast, transport]);
+
+  const registerWriter = useCallback((sessionId: string, fn: ((data: string) => void) | null) => {
+    if (fn) {
+      writersRef.current.set(sessionId, fn);
+      const pending = pendingBufRef.current.get(sessionId);
+      if (pending && pending.length > 0) {
+        for (const chunk of pending) fn(chunk);
+        pendingBufRef.current.delete(sessionId);
+      }
+    } else {
+      writersRef.current.delete(sessionId);
+    }
+  }, []);
+
+  const handleOpenTerminal = useCallback(
+    async (profile: ConnectionProfile, trustHostKey = false): Promise<OpenSessionResult> => {
+      const res = await transport.openSession(profile.id, 100, 30, trustHostKey);
+      if (res.success && res.sessionId) {
+        const tab: TerminalTabSession = {
+          sessionId: res.sessionId,
+          profile,
+          rttMs: res.rttMs,
+          connected: true,
+        };
+        setTabs((prev) => [...prev, tab]);
+        setActiveSessionId(res.sessionId);
+        setSection('terminal');
+        await refresh();
+        pushToast(`Connected to ${profile.name} (${res.rttMs ?? 0} ms).`, 'success');
+      }
+      return res;
+    },
+    [transport, refresh, pushToast],
+  );
+
+  const handleCloseTab = useCallback(
+    async (sessionId: string) => {
+      await transport.closeSession(sessionId).catch(() => {});
+      writersRef.current.delete(sessionId);
+      pendingBufRef.current.delete(sessionId);
+      setTabs((prev) => {
+        const next = prev.filter((t) => t.sessionId !== sessionId);
+        if (activeSessionId === sessionId) {
+          setActiveSessionId(next[next.length - 1]?.sessionId ?? null);
+        }
+        return next;
+      });
+    },
+    [transport, activeSessionId],
+  );
 
   const handleThemeChange = useCallback(
     async (mode: ThemeMode) => {
@@ -184,7 +271,7 @@ export function App() {
       <nav className="sidebar" aria-label="Primary navigation">
         <div className="nav-group-label">Workspace</div>
         {navItem('hosts', 'Hosts', Server, String(profiles.length))}
-        {navItem('terminal', 'Terminal', Terminal)}
+        {navItem('terminal', 'Terminal', Terminal, tabs.length > 0 ? String(tabs.length) : undefined)}
         {navItem('sftp', 'SFTP Files', FolderOpen)}
 
         <div className="nav-group-label">Operations</div>
@@ -204,8 +291,35 @@ export function App() {
 
       <main className="main-content">
         {section === 'hosts' && (
-          <HostsView profiles={profiles} keys={keys} onRefresh={refresh} onToast={pushToast} />
+          <HostsView
+            profiles={profiles}
+            keys={keys}
+            onRefresh={refresh}
+            onOpenTerminal={handleOpenTerminal}
+            onToast={pushToast}
+          />
         )}
+        <div style={{ display: section === 'terminal' ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+          <TerminalView
+            tabs={tabs}
+            activeSessionId={activeSessionId}
+            profiles={profiles}
+            themeMode={prefs.themeMode}
+            scrollbackLines={prefs.scrollbackLines}
+            onSelectTab={setActiveSessionId}
+            onCloseTab={handleCloseTab}
+            onOpenProfile={(p) => {
+              handleOpenTerminal(p, false).then((res) => {
+                if (!res.success) {
+                  setSection('hosts');
+                  pushToast(res.error || 'Connection failed', 'error');
+                }
+              });
+            }}
+            onRegisterWriter={registerWriter}
+            onToast={pushToast}
+          />
+        </div>
         {section === 'keys' && (
           <KeysView keys={keys} profiles={profiles} onRefresh={refresh} onToast={pushToast} />
         )}
