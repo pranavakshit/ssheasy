@@ -16,3 +16,8 @@ easyssh-desktop/src-tauri/target/
 *.db-shm
 easyssh-server/static/
 releases/
+android-app/*.keystore
+android-app/*.jks
+android-app/keystore.properties
+android-app/app/*.keystore
+android-app/app/*.jks
