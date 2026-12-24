@@ -12,19 +12,19 @@ actor "Android Auto\nHead Unit" as car_unit
 
 package "Shared Core & Frontend (v1.1.0)" {
   component "easyssh-core (Rust)\nModels, ShellQuote, SSRF,\nParsers, TOFU, Argon2id/AES-GCM" as core_lib
-  component "easyssh-ui (React + TS + Vite)\nauthStore (RAM JWT), opsCommands,\nvaultCrypto (@noble/hashes + WebCrypto),\nxterm.js, SFTP, Monitor, Docker, Account" as ui_shared
+  component "easyssh-ui (React + TS + Vite)\nauthStore (RAM JWT + Auto-Refresh),\nDefault Login Gate, qrcode.react 2FA QR,\nopsCommands, vaultCrypto, xterm.js, SFTP,\nMonitor, Docker, Account" as ui_shared
 }
 
 package "Windows Native Client (easyssh-desktop)" {
-  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops,\nvault_* IPC, Portable Folder Picker" as desktop_tauri
-  database "Windows DPAPI\nvault_local.json" as dpapi
+  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops,\nvault_* & auth_* IPC, Portable Picker" as desktop_tauri
+  database "Windows DPAPI\nvault_local.json\n(+ refresh & 2FA trust tokens)" as dpapi
   component "mstsc.exe\n(Loopback Tunnel)" as mstsc
   artifact "Offline .easyssh\nEncrypted Backup" as offline_file
 }
 
 package "Android Native Client (in.pranavakshit.easyssh v1.1.0 / vc=2)" {
-  component "Compose App (Kotlin, R8 Release)\nCanvas ANSI Terminal, SFTP, Monitor,\nDocker, Vault Sync, SAF .easyssh, FLAG_SECURE" as android_app
-  database "Android Keystore\nAES-256-GCM" as keystore
+  component "Compose App (Kotlin, R8 Release)\nDefault Login Gate, Canvas ANSI Terminal,\nSFTP, Monitor, Docker, ZXing 2FA QR,\nVault Sync, SAF .easyssh, FLAG_SECURE" as android_app
+  database "Android Keystore\nAES-256-GCM (creds, keys,\nAuthSessionStore RT & 2FA trust)" as keystore
   component "KeepAliveService\n(Foreground Notification)" as keepalive
   component "EasySshCarAppService\n(androidx.car.app Read-Only)" as auto_svc
   component "External RDP App\n(rdp:// Handoff)" as rdp_ext
@@ -38,12 +38,12 @@ node "Oracle VM — /opt/easyssh (aarch64)" {
   component "Relay (/ws/ssh + /v1/relay/diagnose)\nrussh + russh-sftp (8 MB cap)\nSSRF-guarded public IP" as ws_relay
   artifact "Static Web UI\n(easyssh-ui/dist + theme-init.js)" as static_ui
   artifact "Legal & Deletion HTML\n/privacy /eula /tnc /account/delete" as legal_pages
-  component "Sync / Auth / 2FA API\n/v1/* (Dual-Mode, TOTP, Reset, GDPR)" as api_sync
-  database "SQLite WAL\n/opt/easyssh/data/easyssh.db" as sqlite_wal
+  component "Sync / Auth / 2FA API\n/v1/* (Dual-Mode, TOTP + 30d Trust,\nNative/Cookie Refresh, Reset, GDPR)" as api_sync
+  database "SQLite WAL\n/opt/easyssh/data/easyssh.db\n(incl. trusted_2fa_devices)" as sqlite_wal
   database "Isolated KMS Key\n/opt/easyssh/secrets (chmod 400)" as kms_key
   component "Daily Cron (03:00 UTC)\nbackup-sqlite.sh (online backup)" as backup_cron
   database "DB Backups (14-day)\n/opt/easyssh/backups/*.db.gz (0600)" as backup_dir
-  component "docker-mailserver (15.1.0)\nmail.pranavakshit.in:465\n(noreply@pranavakshit.in)" as mailserver
+  component "docker-mailserver (15.1.0)\nmail.pranavakshit.in:465\n(noreply + support alias)" as mailserver
 }
 
 node "Target Infrastructure" {

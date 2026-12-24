@@ -24,7 +24,7 @@ Evolved from [ssheasy.com](https://ssheasy.com) (`https://github.com/pranavakshi
 - **Live Server Monitor:** Isolated exec poller (`2s/5s/10s/Pause`), OS/kernel/uptime, CPU + per-core bars + 60-pt sparklines, RAM/Swap, Disk mounts, Net RX/TX deltas, Listening Ports, GPU (`nvidia-smi`), Processes (`SIGTERM`/`SIGKILL` w/ `PROD` gate), Systemd (`Start/Stop/Restart` + `journalctl -n 100`), read-only Security Posture card
 - **Docker / Podman:** Auto-detect runtime + `sudo -n`, explicit **Start / Stop / Restart** buttons on every container, Pause/Unpause, Remove (`PROD` gate), Shell tab, Logs (tail 200 + search/copy), Inspect (masked env vars w/ reveal), Compose Stacks, Images/Prune, Volumes
 - **Tunnels, Snippets, Power & XRDP:** Saved `-L`/`-R`/`-D` forwards (direct on Desktop/Android; copyable `ssh` commands on Web), Snippets (`Insert`/`Run`), Reboot/Shutdown (`PROD` typed hostname confirm), XRDP status/control, explicit command preview before install, `.rdp` download, Desktop `mstsc.exe` / Android `rdp://` handoff
-- **Cloud Sync, Offline Backups & Legal (Optional):** Cross-platform byte-for-byte compatible **Argon2id + HKDF-SHA256 + AES-256-GCM** encryption across Rust, TypeScript/WebCrypto (`@noble/hashes`), and Kotlin/BouncyCastle (`tests/vault_vectors.json`), Push/Pull Cloud Vault (`409` conflict handling), **`.easyssh`** offline Export/Import (Desktop `rfd`, Web File/Blob, Android SAF), **Easy Recovery** ↔ **Zero-Knowledge** dual-mode switch, optional RFC 6238 TOTP 2FA (+ 8 hashed backup codes + 30s clipboard auto-clear), SMTPS password-reset links via `mail.pranavakshit.in:465`, GDPR export, and transactional hard delete
+- **Account Gate, Persistent Sessions, 2FA QR & Cloud Sync:** Default Login/Signup screen across Web, Windows Desktop, and Android (with **Continue Offline (Local Only)** on Desktop & Android). Access tokens stay strictly in RAM; sessions persist seamlessly via `HttpOnly; SameSite=Strict; Secure` cookies (Web), **Windows DPAPI** (`auth_*` IPC, Desktop), and **Android Keystore AES-256-GCM** (`AuthSessionStore`, Android) with silent startup `/v1/auth/refresh` and automatic `401` retry. Cross-platform byte-for-byte compatible **Argon2id + HKDF-SHA256 + AES-256-GCM** encryption across Rust, TypeScript/WebCrypto (`@noble/hashes`), and Kotlin/BouncyCastle (`tests/vault_vectors.json`), Push/Pull Cloud Vault (`409` conflict handling), **`.easyssh`** offline Export/Import (Desktop `rfd`, Web File/Blob, Android SAF), **Easy Recovery** ↔ **Zero-Knowledge** dual-mode switch, optional RFC 6238 TOTP 2FA with **scannable QR code** (`qrcode.react` on Web/Desktop, ZXing `com.google.zxing:core` on Android, collapsible manual key fallback), **30-day "Skip 2FA on this device"** trust (`trusted_2fa_devices` table + **Revoke Trusted Devices**), 8 hashed backup codes, 30s clipboard auto-clear, SMTPS password-reset links via `mail.pranavakshit.in:465`, GDPR export, and transactional hard delete
 
 ## Live Endpoints (`easyssh.pranavakshit.in`)
 
@@ -71,12 +71,12 @@ dotnet build EasySSH/EasySSH.csproj -c Release
 
 ## Release Artifacts (`releases/` — gitignored)
 
-- `releases/windows/x64/EasySSH_1.1.0_x64-setup.exe` (`4.67 MB`)
-- `releases/windows/x64/EasySSH_1.1.0_x64-portable.exe` (`16.10 MB`, embedded UI assets)
-- `releases/windows/arm64/EasySSH_1.1.0_arm64-setup.exe` (`4.24 MB`)
-- `releases/windows/arm64/EasySSH_1.1.0_arm64-portable.exe` (`13.62 MB`, PE `0xAA64` ARM64, embedded UI assets)
-- `releases/android/EasySSH-1.1.0-arm64-v8a.apk` (`4.98 MB`, V2 release-signed, R8-minified, non-debuggable)
-- `releases/android/EasySSH-1.1.0-armeabi-v7a.apk` (`4.98 MB`, V2 release-signed, R8-minified, non-debuggable)
+- `releases/windows/x64/EasySSH_1.1.0_x64-setup.exe` (`4.90 MB`)
+- `releases/windows/x64/EasySSH_1.1.0_x64-portable.exe` (`16.96 MB`, embedded UI assets)
+- `releases/windows/arm64/EasySSH_1.1.0_arm64-setup.exe` (`4.43 MB`)
+- `releases/windows/arm64/EasySSH_1.1.0_arm64-portable.exe` (`14.24 MB`, PE `0xAA64` ARM64, embedded UI assets)
+- `releases/android/EasySSH-1.1.0-arm64-v8a.apk` (`5.45 MB`, V2 release-signed, R8-minified, non-debuggable)
+- `releases/android/EasySSH-1.1.0-armeabi-v7a.apk` (`5.45 MB`, V2 release-signed, R8-minified, non-debuggable)
 - `releases/SHA256SUMS.txt`
 
 ## Security Highlights
