@@ -8,37 +8,42 @@ skinparam packageStyle rectangle
 actor "Windows User" as user_win
 actor "Web Browser User" as user_web
 actor "Android User" as user_android
+actor "Android Auto\nHead Unit" as car_unit
 
-package "Shared Core & Frontend" {
+package "Shared Core & Frontend (v1.1.0)" {
   component "easyssh-core (Rust)\nModels, ShellQuote, SSRF,\nParsers, TOFU, Argon2id/AES-GCM" as core_lib
-  component "easyssh-ui (React + TS + Vite)\nSystem/Light/Dark, xterm.js,\nSFTP, Monitor, Docker, XRDP, Account" as ui_shared
+  component "easyssh-ui (React + TS + Vite)\nauthStore (RAM JWT), opsCommands,\nvaultCrypto (@noble/hashes + WebCrypto),\nxterm.js, SFTP, Monitor, Docker, Account" as ui_shared
 }
 
 package "Windows Native Client (easyssh-desktop)" {
-  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops,\nEd25519 Keygen, WoL, Diagnostics" as desktop_tauri
+  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops,\nvault_* IPC, Portable Folder Picker" as desktop_tauri
   database "Windows DPAPI\nvault_local.json" as dpapi
   component "mstsc.exe\n(Loopback Tunnel)" as mstsc
+  artifact "Offline .easyssh\nEncrypted Backup" as offline_file
 }
 
-package "Android Native Client (in.pranavakshit.easyssh)" {
-  component "Compose App (Kotlin)\nCanvas ANSI Terminal, SFTP,\nMonitor, Docker, Account, FLAG_SECURE" as android_app
+package "Android Native Client (in.pranavakshit.easyssh v1.1.0 / vc=2)" {
+  component "Compose App (Kotlin, R8 Release)\nCanvas ANSI Terminal, SFTP, Monitor,\nDocker, Vault Sync, SAF .easyssh, FLAG_SECURE" as android_app
   database "Android Keystore\nAES-256-GCM" as keystore
   component "KeepAliveService\n(Foreground Notification)" as keepalive
   component "EasySshCarAppService\n(androidx.car.app Read-Only)" as auto_svc
   component "External RDP App\n(rdp:// Handoff)" as rdp_ext
 }
-actor "Android Auto\nHead Unit" as car_unit
 
 cloud "Cloudflare (Proxied TLS)" as cf
 
 node "Oracle VM — /opt/easyssh (aarch64)" {
-  component "Nginx Reverse Proxy\nCertbot TLS, Real-IP,\nCSP/HSTS, WS access_log off" as nginx_edge
-  component "easyssh-server (Rust axum)\nNon-root UID 10001, read_only,\n127.0.0.1:8088" as server_axum
-  artifact "Static Web UI\n(easyssh-ui/dist)" as static_ui
+  component "Nginx Reverse Proxy\nCertbot TLS, Real-IP, Single Headers,\nStrict CSP (script-src 'self'), WS no-log" as nginx_edge
+  component "easyssh-server (Rust axum v1.1.0)\nNon-root UID 10001, read_only,\n127.0.0.1:8088" as server_axum
+  component "Relay (/ws/ssh + /v1/relay/diagnose)\nrussh + russh-sftp (8 MB cap)\nSSRF-guarded public IP" as ws_relay
+  artifact "Static Web UI\n(easyssh-ui/dist + theme-init.js)" as static_ui
   artifact "Legal & Deletion HTML\n/privacy /eula /tnc /account/delete" as legal_pages
-  component "Sync / Auth / 2FA API\n/v1/* (Dual-Mode, TOTP, GDPR)" as api_sync
+  component "Sync / Auth / 2FA API\n/v1/* (Dual-Mode, TOTP, Reset, GDPR)" as api_sync
   database "SQLite WAL\n/opt/easyssh/data/easyssh.db" as sqlite_wal
   database "Isolated KMS Key\n/opt/easyssh/secrets (chmod 400)" as kms_key
+  component "Daily Cron (03:00 UTC)\nbackup-sqlite.sh (online backup)" as backup_cron
+  database "DB Backups (14-day)\n/opt/easyssh/backups/*.db.gz (0600)" as backup_dir
+  component "docker-mailserver (15.1.0)\nmail.pranavakshit.in:465\n(noreply@pranavakshit.in)" as mailserver
 }
 
 node "Target Infrastructure" {
@@ -54,12 +59,13 @@ package "Legacy Reference Stack (Intact Fallback)" {
 }
 
 user_win -[#2F81F7]-> ui_shared : Interacts (Desktop)
-ui_shared -[#9A6700]-> desktop_tauri : Tauri IPC
+ui_shared -[#9A6700]-> desktop_tauri : Tauri IPC (incl. vault_*)
 desktop_tauri -[#D29922]-> core_lib : Reuses crate
 desktop_tauri -[#F85149]-> dpapi : Encrypts creds/keys
 desktop_tauri -[#39C5CF]-> target_ssh : Direct TCP SSH/SFTP/Ops
 desktop_tauri -[#FF7B72]-> mstsc : Ephemeral :0 -> :3389
 desktop_tauri -[#56D364]-> api_sync : Optional HTTPS Sync
+desktop_tauri -[#E0AF68]-> offline_file : Export/Import (.easyssh)
 
 user_web -[#3FB950]-> cf : HTTPS / WSS
 cf -[#D2A8FF]-> nginx_edge : CF-Connecting-IP + TLS
@@ -70,7 +76,11 @@ server_axum -[#0969DA]-> static_ui : Serves /
 server_axum -[#1A7F37]-> legal_pages : Serves legal routes
 server_axum -[#7EE787]-> sqlite_wal : Users/Vault/10 Snapshots
 server_axum -[#FF9BCE]-> kms_key : Easy Recovery DEK wrap
-server_axum -[#8B949E]-> target_ssh : Zero-log SSRF-guarded relay
+server_axum -[#64B5F6]-> ws_relay : Upgrades /ws/ssh & diagnose
+ws_relay -[#8B949E]-> target_ssh : Zero-log SSRF-guarded SSH/SFTP
+api_sync -[#FF8A65]-> mailserver : SMTPS :465 reset links (lettre)
+backup_cron -[#4DB6AC]-> sqlite_wal : Atomic .backup() (RO)
+backup_cron -[#BA68C8]-> backup_dir : Gzipped snapshot (no KMS)
 
 user_android -[#A371F7]-> android_app : Interacts (Mobile)
 android_app -[#BC8CFF]-> keystore : Encrypts creds/keys
@@ -78,6 +88,7 @@ android_app -[#E3B341]-> keepalive : Keeps session alive
 android_app -[#58A6FF]-> target_ssh : Direct TCP SSHJ/SFTP/Ops
 android_app -[#F78166]-> rdp_ext : rdp:// Intent
 android_app -[#79C0FF]-> api_sync : Optional HTTPS Sync
+android_app -[#C5E1A5]-> offline_file : SAF .easyssh Backup
 android_app -[#FF6E40]-> auto_svc : SessionHub stats
 auto_svc -[#00BFA5]-> car_unit : Read-only templates
 
