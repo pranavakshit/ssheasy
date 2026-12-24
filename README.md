@@ -73,7 +73,8 @@ dotnet build EasySSH/EasySSH.csproj -c Release
 
 - `releases/windows/x64/EasySSH_1.1.0_x64-setup.exe` (`4.67 MB`)
 - `releases/windows/x64/EasySSH_1.1.0_x64-portable.exe` (`16.10 MB`, embedded UI assets)
-- `releases/windows/arm64/` *(awaiting one-time Admin install of VS Build Tools 2019 `Microsoft.VisualStudio.Component.VC.Tools.ARM64`)*
+- `releases/windows/arm64/EasySSH_1.1.0_arm64-setup.exe` (`4.24 MB`)
+- `releases/windows/arm64/EasySSH_1.1.0_arm64-portable.exe` (`13.62 MB`, PE `0xAA64` ARM64, embedded UI assets)
 - `releases/android/EasySSH-1.1.0-arm64-v8a.apk` (`4.98 MB`, V2 release-signed, R8-minified, non-debuggable)
 - `releases/android/EasySSH-1.1.0-armeabi-v7a.apk` (`4.98 MB`, V2 release-signed, R8-minified, non-debuggable)
 - `releases/SHA256SUMS.txt`
