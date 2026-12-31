@@ -1,3 +1,13 @@
+pub const LEGAL_VERSION: &str = "2026-12-31.1";
+pub const LEGAL_UPDATED_AT: &str = "2026-12-31T00:00:00Z";
+pub const LEGAL_SUMMARY_BULLETS: &[&str] = &[
+    "Updated retention to 180 days: Days 0–30 remain self-service recoverable; Days 31–180 allow tracked restore or permanent wipe requests; Day 181 permanently deletes data.",
+    "Added configurable inactive account auto-deletion (30, 60, 90, 180, or 365 days default). Switching to Never delete — or back to auto-delete — requires approval (max 5 requests / 30 min).",
+    "Added mandatory 5-minute Web session auto-logout and optional SSH/RDP/VNC idle auto-disconnect (5 min–8 hours or Never).",
+    "Added opt-in App Lock (off by default), public-key-only FIDO2/WebAuthn Passkeys, opt-in RDP microphone & SAF folder sharing/syncing, and open-source notices for FreeRDP, OpenSSL, noVNC, and webauthn-rs.",
+    "Added a non-binding 'In Simple Words' summary above the binding 'Legal, to Be Referred' terms.",
+];
+
 const PRIVACY_MD: &str = include_str!("../../docs/legal/PRIVACY.md");
 const EULA_MD: &str = include_str!("../../docs/legal/EULA.md");
 const TERMS_MD: &str = include_str!("../../docs/legal/TERMS.md");
@@ -128,13 +138,14 @@ pub fn delete_account_html() -> String {
     page_shell(
         "Delete Account & Data",
         r#"<h1>Delete Your EasySSH Account &amp; Data</h1>
-<p>You can permanently delete your EasySSH cloud account, encrypted vault, all 10 snapshots, active device sessions, and optional 2FA secrets at any time.</p>
+<p><strong>In Simple Words (Non-Binding Summary):</strong> You can delete your cloud account anytime. For the first 30 days you can cancel the deletion yourself. From day 31 to day 180 you can request restoration or permanent wipe. On day 181 everything live is permanently erased. The formal terms in <code>/tnc</code> and <code>/privacy</code> govern legally.</p>
 <ul>
-<li><strong>In-app (30-day grace period):</strong> Sign in at <a href="/">EasySSH Web</a>, Windows Desktop, or Android, open <strong>Account &amp; Sync</strong>, and click <strong>Delete Account Permanently</strong>. All active sessions and sync are immediately paused, and permanent deletion executes automatically <strong>30 days</strong> after the request.</li>
-<li><strong>Cancel during 30 days:</strong> If you sign back in within 30 days, EasySSH shows a live <code>dd:hh:mm:ss left</code> countdown screen where you can click <strong>Cancel Deletion &amp; Restore Account</strong> at any moment before the deadline expires.</li>
-<li><strong>Via email:</strong> Send a deletion request from your registered email address to <code>support@pranavakshit.in</code> with subject <code>Account Deletion Request</code>. Requests are processed within 30 days.</li>
-<li><strong>Direct API:</strong> Authenticated clients call <code>DELETE /v1/account</code> (or <code>POST /v1/account/cancel-deletion</code> within the 30-day window). Once the 30-day timer expires, an automated transaction permanently deletes every associated row.</li>
+<li><strong>Days 0–30 (Self-Service Cancel):</strong> Sign in at <a href="/">EasySSH Web</a>, Windows, Linux, or Android, open <strong>Account &amp; Sync</strong>, and request deletion. Sessions pause immediately, and signing back in within 30 days lets you click <strong>Cancel Deletion &amp; Restore Account</strong> directly.</li>
+<li><strong>Days 31–180 (Extended Retention Hold):</strong> Self-service cancellation locks. Sign in to view the remaining countdown and submit a tracked <strong>Request Restoration</strong> or <strong>Request Permanent Wipe</strong> request (max 5 requests per 30 minutes).</li>
+<li><strong>Day 181+ (Permanent Erasure):</strong> An automated database transaction permanently deletes every live row tied to your account.</li>
+<li><strong>Inactive accounts:</strong> Accounts not scheduled for deletion expire automatically after your configured inactivity interval (<code>30</code>, <code>60</code>, <code>90</code>, <code>180</code>, or <code>365</code> days default). <code>Never delete</code> requires administrator approval.</li>
+<li><strong>Direct API / Email:</strong> Authenticated clients call <code>DELETE /v1/account</code>, or email <code>support@pranavakshit.in</code> from your registered address.</li>
 </ul>
-<blockquote>Once permanently deleted after the 30-day grace period, 100% of server-side data is removed and cannot be recovered (prior disaster-recovery SQLite backups age out within 14 days). Local SSH profiles/keys stored offline on your Windows or Android device remain under your control until you clear app data or uninstall.</blockquote>"#,
+<blockquote>Once permanently deleted on day 181, 100% of live server-side data is removed and unrecoverable (prior compressed disaster-recovery database backups age out automatically within 14 days). Local offline profiles and keys stay on your devices until you clear app data or uninstall.</blockquote>"#,
     )
 }

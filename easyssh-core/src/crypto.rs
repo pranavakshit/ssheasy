@@ -477,6 +477,42 @@ pub fn canonical_vault_hash_from_json(raw_json: &str) -> Result<String, CryptoEr
         feed_opt_str(&mut h, k.passphrase.as_deref());
     }
 
+    // Append customEnvTags only when non-empty so existing v1.1.x vaults preserve identical hashes.
+    let mut custom_tags: Vec<(String, String)> = Vec::new();
+    if let Some(arr) = root
+        .get("preferences")
+        .and_then(|p| p.get("customEnvTags"))
+        .and_then(|x| x.as_array())
+    {
+        for t in arr {
+            let Some(name) = t
+                .get("name")
+                .and_then(|x| x.as_str())
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let color = t
+                .get("color")
+                .and_then(|x| x.as_str())
+                .unwrap_or("violet")
+                .trim()
+                .to_ascii_lowercase();
+            custom_tags.push((name, color));
+        }
+    }
+    custom_tags.sort_by(|a, b| a.0.cmp(&b.0));
+    custom_tags.dedup_by(|a, b| a.0 == b.0);
+    if !custom_tags.is_empty() {
+        h.update(b"EASYSSH-CUSTOM-TAGS-V1\0");
+        feed_u32(&mut h, custom_tags.len() as u32);
+        for (name, color) in &custom_tags {
+            feed_opt_str(&mut h, Some(name));
+            feed_opt_str(&mut h, Some(color));
+        }
+    }
+
     let digest = h.finalize();
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -605,5 +641,25 @@ mod tests {
         let c = b.replace("\"host\": \"2.2.2.2\"", "\"host\": \"3.3.3.3\"");
         let hc = canonical_vault_hash_from_json(&c).unwrap();
         assert_ne!(ha, hc);
+    }
+
+    #[test]
+    fn canonical_vault_hash_tracks_custom_tags_without_breaking_empty() {
+        let base = r#"{"profiles":[],"secrets":{},"keys":[]}"#;
+        let with_empty = r#"{"profiles":[],"secrets":{},"keys":[],"preferences":{"customEnvTags":[]}}"#;
+        assert_eq!(
+            canonical_vault_hash_from_json(base).unwrap(),
+            canonical_vault_hash_from_json(with_empty).unwrap()
+        );
+        let with_tag = r#"{"profiles":[],"secrets":{},"keys":[],"preferences":{"customEnvTags":[{"name":"LAB","color":"violet"}]}}"#;
+        let with_recolor = r#"{"profiles":[],"secrets":{},"keys":[],"preferences":{"customEnvTags":[{"name":"lab","color":"cyan"}]}}"#;
+        assert_ne!(
+            canonical_vault_hash_from_json(base).unwrap(),
+            canonical_vault_hash_from_json(with_tag).unwrap()
+        );
+        assert_ne!(
+            canonical_vault_hash_from_json(with_tag).unwrap(),
+            canonical_vault_hash_from_json(with_recolor).unwrap()
+        );
     }
 }

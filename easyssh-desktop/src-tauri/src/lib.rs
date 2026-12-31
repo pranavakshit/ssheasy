@@ -1,3 +1,4 @@
+mod app_lock;
 mod dpapi;
 mod ops;
 mod session;
@@ -5,13 +6,15 @@ mod sftp;
 mod ssh;
 mod store;
 mod tunnels;
+mod vnc_bridge;
 
+use app_lock::LockCapabilities;
 use easyssh_core::models::{
     AppPreferences, ConnectionProfile, KnownHostEntry, ProcessInfo, SecurityPosture, SystemdUnit,
     ThemeMode,
 };
 use easyssh_core::parsers::parse_ssh_config;
-use ops::{ContainerListResult, MonitorSnapshot, MonitorState};
+use ops::{ContainerListResult, MonitorSnapshot, MonitorState, RemoteDesktopProbe};
 use session::{DiagnosticsResult, OpenSessionResult, SessionManager};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,7 +23,8 @@ use store::{
     StoredKeySummary,
 };
 use tauri::{AppHandle, Emitter, Manager, State, Theme, WindowEvent};
-use tunnels::{ActiveTunnelInfo, TunnelManager};
+use tunnels::{ActiveTunnelInfo, RdpLaunchOptions, TunnelManager};
+use vnc_bridge::{VncBridgeInfo, VncBridgeManager};
 
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 
@@ -29,6 +33,7 @@ struct AppState {
     sessions: Arc<SessionManager>,
     monitor: Arc<MonitorState>,
     tunnels: Arc<TunnelManager>,
+    vnc: Arc<VncBridgeManager>,
 }
 
 #[tauri::command]
@@ -547,6 +552,75 @@ fn launch_mstsc(local_port: u16) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn rd_probe(state: State<'_, AppState>, session_id: String) -> Result<RemoteDesktopProbe, String> {
+    ops::probe_remote_desktop(state.sessions.clone(), &session_id).await
+}
+
+#[tauri::command]
+async fn rd_run_setup(
+    state: State<'_, AppState>,
+    session_id: String,
+    os_family: String,
+) -> Result<String, String> {
+    ops::run_remote_desktop_setup(state.sessions.clone(), &session_id, &os_family).await
+}
+
+#[tauri::command]
+fn rd_launch_client(local_port: u16, opts: RdpLaunchOptions) -> Result<String, String> {
+    tunnels::launch_remote_desktop(local_port, opts)
+}
+
+#[tauri::command]
+async fn vnc_start_bridge(state: State<'_, AppState>, local_port: u16) -> Result<VncBridgeInfo, String> {
+    state.vnc.start(local_port).await
+}
+
+#[tauri::command]
+fn vnc_stop_bridge(state: State<'_, AppState>, bridge_id: String) {
+    state.vnc.stop(&bridge_id);
+}
+
+#[tauri::command]
+fn stop_tunnels_for_session(state: State<'_, AppState>, session_id: String) {
+    state.tunnels.stop_for_session(&session_id);
+}
+
+#[tauri::command]
+fn pick_share_folder() -> Result<Option<String>, String> {
+    Ok(rfd::FileDialog::new()
+        .set_title("Select or Create Folder to Share with Remote Desktop")
+        .pick_folder()
+        .map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn add_custom_env_tag(
+    state: State<'_, AppState>,
+    name: String,
+    color: String,
+) -> Result<AppPreferences, String> {
+    state.store.add_custom_env_tag(&name, &color)
+}
+
+#[tauri::command]
+fn delete_custom_env_tag(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<(AppPreferences, usize), String> {
+    state.store.delete_custom_env_tag(&name)
+}
+
+#[tauri::command]
+fn app_lock_capabilities() -> LockCapabilities {
+    app_lock::capabilities()
+}
+
+#[tauri::command]
+fn app_lock_verify_os(reason: String) -> Result<bool, String> {
+    app_lock::verify_os_user(&reason)
+}
+
+#[tauri::command]
 fn auth_get_tokens(state: State<'_, AppState>) -> store::StoredAuthTokens {
     state.store.get_auth_tokens()
 }
@@ -702,12 +776,14 @@ pub fn run() {
     let sessions = Arc::new(SessionManager::default());
     let monitor = Arc::new(MonitorState::default());
     let tunnels = Arc::new(TunnelManager::default());
+    let vnc = Arc::new(VncBridgeManager::default());
     tauri::Builder::default()
         .manage(AppState {
             store,
             sessions,
             monitor,
             tunnels,
+            vnc,
         })
         .invoke_handler(tauri::generate_handler![
             list_profiles,
@@ -770,6 +846,17 @@ pub fn run() {
             stop_local_tunnel,
             list_active_tunnels,
             launch_mstsc,
+            rd_probe,
+            rd_run_setup,
+            rd_launch_client,
+            vnc_start_bridge,
+            vnc_stop_bridge,
+            stop_tunnels_for_session,
+            pick_share_folder,
+            add_custom_env_tag,
+            delete_custom_env_tag,
+            app_lock_capabilities,
+            app_lock_verify_os,
             auth_get_tokens,
             auth_save_tokens,
             auth_clear_tokens,

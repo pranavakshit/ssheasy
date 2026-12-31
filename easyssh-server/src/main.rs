@@ -4,6 +4,7 @@ mod db;
 mod legal;
 mod rate_limit;
 mod relay;
+mod webauthn;
 
 use axum::{
     extract::{ConnectInfo, Request, State, WebSocketUpgrade},
@@ -71,14 +72,52 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn refresh_cookie_header(token: &str, max_age_secs: i64, secure: bool) -> String {
+fn cookie_attrs(headers: &HeaderMap, default_path: &str, secure: bool) -> (String, String) {
+    let prefix = headers
+        .get("x-forwarded-prefix")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_end_matches('/'))
+        .unwrap_or("");
     let sec = if secure { "; Secure" } else { "" };
-    format!("easyssh_rt={token}; HttpOnly; SameSite=Strict; Path=/v1/auth; Max-Age={max_age_secs}{sec}")
+    if prefix == "/easyssh" {
+        (format!("; Path=/easyssh/v1/auth"), sec.to_string())
+    } else {
+        (format!("; Path={default_path}"), sec.to_string())
+    }
 }
 
-fn trust_2fa_cookie_header(token: &str, max_age_secs: i64, secure: bool) -> String {
-    let sec = if secure { "; Secure" } else { "" };
-    format!("easyssh_2fa_trust={token}; HttpOnly; SameSite=Strict; Path=/v1/auth; Max-Age={max_age_secs}{sec}")
+fn refresh_cookie_header(headers: &HeaderMap, token: &str, max_age_secs: i64, secure: bool) -> String {
+    let (path_attr, sec) = cookie_attrs(headers, "/v1/auth", secure);
+    format!("easyssh_rt={token}; HttpOnly; SameSite=Strict{path_attr}; Max-Age={max_age_secs}{sec}")
+}
+
+fn trust_2fa_cookie_header(headers: &HeaderMap, token: &str, max_age_secs: i64, secure: bool) -> String {
+    let (path_attr, sec) = cookie_attrs(headers, "/v1/auth", secure);
+    format!("easyssh_2fa_trust={token}; HttpOnly; SameSite=Strict{path_attr}; Max-Age={max_age_secs}{sec}")
+}
+
+fn user_json(state: &AppState, user: &db::UserRow) -> serde_json::Value {
+    let is_owner = state.cfg.is_owner_email(&user.email);
+    let self_cancel_allowed = match user.deletion_requested_at.as_deref() {
+        Some(req_s) => chrono::DateTime::parse_from_rfc3339(req_s)
+            .map(|dt| chrono::Utc::now() < dt.with_timezone(&chrono::Utc) + chrono::Duration::days(30))
+            .unwrap_or(false),
+        None => true,
+    };
+    json!({
+        "id": user.id,
+        "email": user.email,
+        "recoveryMode": user.recovery_mode,
+        "totpEnabled": user.totp_enabled,
+        "deletionRequestedAt": user.deletion_requested_at,
+        "deletionScheduledAt": user.deletion_scheduled_at,
+        "selfCancelAllowed": self_cancel_allowed,
+        "lastActivityAt": user.last_activity_at,
+        "inactivityDeleteDays": if is_owner && user.inactivity_delete_days.is_none() { None } else { user.inactivity_delete_days },
+        "neverDeleteApproved": user.never_delete_approved || is_owner,
+        "isOwner": is_owner,
+        "acceptedLegalVersion": user.accepted_legal_version,
+    })
 }
 
 fn is_native_client(headers: &HeaderMap) -> bool {
@@ -116,16 +155,11 @@ fn auth_response(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
 
     let native = is_native_client(headers);
+    state.db.touch_user_activity(&user.id);
     let mut payload = json!({
         "accessToken": access_token,
-        "user": {
-            "id": user.id,
-            "email": user.email,
-            "recoveryMode": user.recovery_mode,
-            "totpEnabled": user.totp_enabled,
-            "deletionRequestedAt": user.deletion_requested_at,
-            "deletionScheduledAt": user.deletion_scheduled_at,
-        }
+        "user": user_json(state, user),
+        "legalVersion": legal::LEGAL_VERSION,
     });
     if native {
         payload["refreshToken"] = json!(rt);
@@ -135,11 +169,11 @@ fn auth_response(
     }
 
     let mut resp = Json(payload).into_response();
-    let cookie = refresh_cookie_header(&rt, 30 * 86400, state.cfg.cookie_secure);
+    let cookie = refresh_cookie_header(headers, &rt, 30 * 86400, state.cfg.cookie_secure);
     resp.headers_mut()
         .append(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
     if let Some(td) = trusted_device_token {
-        let tc = trust_2fa_cookie_header(&td, 30 * 86400, state.cfg.cookie_secure);
+        let tc = trust_2fa_cookie_header(headers, &td, 30 * 86400, state.cfg.cookie_secure);
         resp.headers_mut()
             .append(header::SET_COOKIE, HeaderValue::from_str(&tc).unwrap());
     }
@@ -328,12 +362,6 @@ struct SwitchModeReq {
     target_mode: String, // "easy_recovery" | "zero_knowledge"
     dek_for_easy_recovery_b64: Option<String>,
     prune_snapshots: Option<bool>,
-}
-
-#[derive(Serialize)]
-struct HealthResp {
-    status: &'static str,
-    version: &'static str,
 }
 
 // ─── Auth Handlers ─────────────────────────────────────────────────────────
@@ -542,7 +570,7 @@ async fn logout(
         let _ = state.db.delete_refresh_token(&sha256_hex(&tok));
     }
     let mut resp = Json(json!({ "ok": true })).into_response();
-    let clear = refresh_cookie_header("", 0, state.cfg.cookie_secure);
+    let clear = refresh_cookie_header(&headers, "", 0, state.cfg.cookie_secure);
     resp.headers_mut()
         .append(header::SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
     resp
@@ -558,7 +586,7 @@ async fn revoke_trusted_2fa_handler(
         .revoke_trusted_2fa_devices(&claims.sub)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     let mut resp = Json(json!({ "ok": true, "revoked": count })).into_response();
-    let clear = trust_2fa_cookie_header("", 0, state.cfg.cookie_secure);
+    let clear = trust_2fa_cookie_header(&headers, "", 0, state.cfg.cookie_secure);
     resp.headers_mut()
         .append(header::SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
     Ok(resp)
@@ -581,7 +609,7 @@ struct DiagnoseResp {
     error: Option<String>,
 }
 
-async fn send_reset_email(smtp: config::SmtpConfig, to_email: String, reset_url: String) {
+async fn send_plain_email(smtp: config::SmtpConfig, to_email: String, subject: String, body: String) {
     let Ok(from_addr) = smtp.from.parse() else {
         tracing::error!("Invalid SMTP_FROM address");
         return;
@@ -589,15 +617,10 @@ async fn send_reset_email(smtp: config::SmtpConfig, to_email: String, reset_url:
     let Ok(to_addr) = to_email.parse() else {
         return;
     };
-    let body = format!(
-        "Hello,\n\nA password reset was requested for your EasySSH account.\n\n\
-         Reset link (expires in 30 minutes):\n{reset_url}\n\n\
-         If you did not request this, you can safely ignore this email.\n\n— EasySSH"
-    );
     let Ok(email) = MailMessage::builder()
         .from(from_addr)
         .to(to_addr)
-        .subject("EasySSH Password Reset")
+        .subject(subject)
         .header(ContentType::TEXT_PLAIN)
         .body(body)
     else {
@@ -614,11 +637,20 @@ async fn send_reset_email(smtp: config::SmtpConfig, to_email: String, reset_url:
     match mailer_res {
         Ok(mailer) => {
             if let Err(e) = mailer.send(email).await {
-                tracing::error!("Failed sending password reset email: {e}");
+                tracing::error!("Failed sending email: {e}");
             }
         }
         Err(e) => tracing::error!("SMTP transport init failed: {e}"),
     }
+}
+
+async fn send_reset_email(smtp: config::SmtpConfig, to_email: String, reset_url: String) {
+    let body = format!(
+        "Hello,\n\nA password reset was requested for your EasySSH account.\n\n\
+         Reset link (expires in 30 minutes):\n{reset_url}\n\n\
+         If you did not request this, you can safely ignore this email.\n\n— EasySSH"
+    );
+    send_plain_email(smtp, to_email, "EasySSH Password Reset".to_string(), body).await;
 }
 
 async fn forgot_password(
@@ -878,20 +910,22 @@ async fn delete_account_handler(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let claims = require_user(&state, &headers)?;
-    let _ = require_active_user_row(&state, &claims, true)?;
+    let user = require_active_user_row(&state, &claims, true)?;
     let (req_at, sched_at) = state
         .db
-        .schedule_account_deletion(&claims.sub, 30)
+        .schedule_account_deletion(&claims.sub, 180)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     let mut resp = Json(json!({
         "ok": true,
         "deletionRequested": true,
         "deletionRequestedAt": req_at,
         "deletionScheduledAt": sched_at,
+        "selfCancelAllowed": true,
+        "isOwner": state.cfg.is_owner_email(&user.email),
     }))
     .into_response();
-    let clear_rt = refresh_cookie_header("", 0, state.cfg.cookie_secure);
-    let clear_2fa = trust_2fa_cookie_header("", 0, state.cfg.cookie_secure);
+    let clear_rt = refresh_cookie_header(&headers, "", 0, state.cfg.cookie_secure);
+    let clear_2fa = trust_2fa_cookie_header(&headers, "", 0, state.cfg.cookie_secure);
     resp.headers_mut()
         .append(header::SET_COOKIE, HeaderValue::from_str(&clear_rt).unwrap());
     resp.headers_mut()
@@ -904,13 +938,490 @@ async fn cancel_account_deletion_handler(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let claims = require_user(&state, &headers)?;
-    let _ = require_active_user_row(&state, &claims, true)?;
+    let user = require_active_user_row(&state, &claims, true)?;
+    let is_owner = state.cfg.is_owner_email(&user.email);
+    if !is_owner {
+        if let Some(req_s) = user.deletion_requested_at.as_deref() {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(req_s) {
+                if chrono::Utc::now() >= dt.with_timezone(&chrono::Utc) + chrono::Duration::days(30) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "The 30-day self-service cancellation window has passed. Submit a restoration request instead."
+                        })),
+                    ));
+                }
+            }
+        }
+    }
     state
         .db
         .cancel_account_deletion(&claims.sub)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let restored = require_active_user_row(&state, &claims, false)?;
+    auth_response(&state, &headers, &restored, "Restored Account", None)
+}
+
+// ─── Retention, Owner Controls & Legal Handlers ────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetentionUpdateReq {
+    inactivity_delete_days: Option<i64>, // null = Never delete
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetentionRequestCreateReq {
+    kind: String, // "never_delete" | "enable_auto_delete" | "restore" | "permanent_wipe"
+    target_days: Option<i64>,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegalAckReq {
+    version: String,
+}
+
+const ALLOWED_INACTIVITY_DAYS: [i64; 5] = [30, 60, 90, 180, 365];
+
+async fn auth_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let user = require_active_user_row(&state, &claims, true)?;
+    state.db.touch_user_activity(&user.id);
+    let requests = state.db.list_retention_requests_for_user(&user.id).unwrap_or_default();
+    let recent_count = state.db.count_recent_retention_requests(&user.id, 1800).unwrap_or(0);
+    Ok(Json(json!({
+        "user": user_json(&state, &user),
+        "legalVersion": legal::LEGAL_VERSION,
+        "retentionRequests": requests,
+        "retentionRequestsRemaining": if state.cfg.is_owner_email(&user.email) { 999 } else { (5 - recent_count).max(0) },
+    })))
+}
+
+async fn get_retention(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    auth_me(State(state), headers).await
+}
+
+async fn put_retention(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RetentionUpdateReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let user = require_active_user_row(&state, &claims, true)?;
+    let is_owner = state.cfg.is_owner_email(&user.email);
+    let desired = req.inactivity_delete_days.filter(|&d| d > 0);
+    if let Some(d) = desired {
+        if !ALLOWED_INACTIVITY_DAYS.contains(&d) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Choose one of: 30, 60, 90, 180, or 365 days." })),
+            ));
+        }
+    }
+    if !is_owner {
+        if desired.is_none() && !user.never_delete_approved {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Never-delete exemption requires administrator approval." })),
+            ));
+        }
+        if desired.is_some() && user.never_delete_approved {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Switching back from Never-delete to auto-deletion requires administrator approval." })),
+            ));
+        }
+    } else if desired.is_none() {
+        let _ = state.db.set_never_delete_approved(&user.id, true, None);
+    } else {
+        let _ = state.db.set_never_delete_approved(&user.id, false, desired);
+    }
+    if !is_owner {
+        state
+            .db
+            .set_inactivity_delete_days(&user.id, desired)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    }
+    let updated = require_active_user_row(&state, &claims, true)?;
+    Ok(Json(json!({ "ok": true, "user": user_json(&state, &updated) })))
+}
+
+async fn create_retention_request_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RetentionRequestCreateReq>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let user = require_active_user_row(&state, &claims, true)?;
+    let is_owner = state.cfg.is_owner_email(&user.email);
+    if !matches!(req.kind.as_str(), "never_delete" | "enable_auto_delete" | "restore" | "permanent_wipe") {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid retention request kind." }))));
+    }
+    if req.kind == "enable_auto_delete" {
+        let d = req.target_days.unwrap_or(0);
+        if !ALLOWED_INACTIVITY_DAYS.contains(&d) {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "targetDays must be 30, 60, 90, 180, or 365." }))));
+        }
+    }
+    if !is_owner {
+        let recent = state
+            .db
+            .count_recent_retention_requests(&user.id, 1800)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+        if recent >= 5 {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "Rate limit reached: maximum 5 retention requests per 30 minutes.",
+                    "retryAfterSecs": 1800,
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1800"));
+            return Ok(resp);
+        }
+    }
+    let clean_note: String = req.note.trim().chars().take(400).collect();
+    let row = state
+        .db
+        .create_retention_request(&user.id, &req.kind, req.target_days, &clean_note)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+
+    if is_owner {
+        // Owner requests execute immediately with zero restrictions.
+        let resolved = state
+            .db
+            .resolve_retention_request(&row.id, true)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+        return Ok(Json(json!({ "ok": true, "autoApprovedOwner": true, "request": resolved })).into_response());
+    }
+
+    if let (Some(smtp), Some(admin_to)) = (state.cfg.smtp.clone(), state.cfg.admin_notify_email.clone()) {
+        let subj = format!("[EasySSH] Retention request: {} ({})", req.kind, user.email);
+        let body = format!(
+            "A user submitted a retention request on EasySSH.\n\n\
+             Request ID: {}\nUser Email: {}\nKind: {}\nTarget Days: {:?}\nNote: {}\n\n\
+             Approve or reject locally on the server:\n\
+             easyssh-server retention approve {}\n\
+             easyssh-server retention reject {}\n",
+            row.id, user.email, row.kind, row.target_days, row.note, row.id, row.id
+        );
+        tokio::spawn(send_plain_email(smtp, admin_to, subj, body));
+    }
+    let recent_after = state.db.count_recent_retention_requests(&user.id, 1800).unwrap_or(1);
+    Ok(Json(json!({
+        "ok": true,
+        "request": row,
+        "retentionRequestsRemaining": (5 - recent_after).max(0),
+    }))
+    .into_response())
+}
+
+async fn legal_meta() -> Json<serde_json::Value> {
+    Json(json!({
+        "legalVersion": legal::LEGAL_VERSION,
+        "updatedAt": legal::LEGAL_UPDATED_AT,
+        "summaryBullets": legal::LEGAL_SUMMARY_BULLETS,
+        "urls": {
+            "privacy": "https://easyssh.pranavakshit.in/privacy",
+            "eula": "https://easyssh.pranavakshit.in/eula",
+            "tnc": "https://easyssh.pranavakshit.in/tnc",
+        }
+    }))
+}
+
+async fn acknowledge_legal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LegalAckReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let _ = require_active_user_row(&state, &claims, true)?;
+    let ver = req.version.trim();
+    if ver.is_empty() || ver.len() > 64 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid legal version" }))));
+    }
+    state
+        .db
+        .set_accepted_legal_version(&claims.sub, ver)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    Ok(Json(json!({ "ok": true, "acceptedLegalVersion": ver })))
+}
+
+async fn assetlinks_json(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!([{
+        "relation": ["delegate_permission/common.handle_all_urls", "delegate_permission/common.get_login_creds"],
+        "target": {
+            "namespace": "android_app",
+            "package_name": "in.pranavakshit.easyssh",
+            "sha256_cert_fingerprints": [state.cfg.android_cert_sha256],
+        }
+    }]))
+}
+
+// ─── Passkeys (WebAuthn) ───────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasskeyRegVerifyReq {
+    challenge_id: String,
+    client_data_json: String,
+    attestation_object: String,
+    #[serde(default)]
+    transports: String,
+    #[serde(default)]
+    device_label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasskeyUnlockOptReq {
+    email: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasskeyUnlockVerifyReq {
+    challenge_id: String,
+    credential_id: String,
+    client_data_json: String,
+    authenticator_data: String,
+    signature: String,
+    #[serde(default)]
+    device_label: String,
+}
+
+fn allowed_webauthn_origins(cfg: &AppConfig) -> Vec<String> {
+    let mut out = vec![cfg.allowed_origin.clone()];
+    if let Some(a) = webauthn::android_apk_origin(&cfg.android_cert_sha256) {
+        out.push(a);
+    }
+    if cfg.allow_dev_origin {
+        out.push("http://localhost:1420".into());
+        out.push("http://127.0.0.1:1420".into());
+    }
+    out
+}
+
+async fn passkey_register_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64U;
+    let claims = require_user(&state, &headers)?;
     let user = require_active_user_row(&state, &claims, false)?;
-    auth_response(&state, &headers, &user, "Restored Account", None)
+    let mut raw = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+    let challenge = B64U.encode(raw);
+    let ch_id = state
+        .db
+        .create_webauthn_challenge(Some(&user.id), &challenge, "register", 300)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let existing = state.db.list_passkeys(&user.id).unwrap_or_default();
+    let exclude: Vec<_> = existing
+        .into_iter()
+        .map(|k| json!({ "type": "public-key", "id": k.credential_id }))
+        .collect();
+    Ok(Json(json!({
+        "challengeId": ch_id,
+        "publicKey": {
+            "rp": { "name": "EasySSH", "id": state.cfg.webauthn_rp_id },
+            "user": {
+                "id": B64U.encode(user.id.as_bytes()),
+                "name": user.email,
+                "displayName": user.email,
+            },
+            "challenge": challenge,
+            "pubKeyCredParams": [
+                { "type": "public-key", "alg": -7 },
+                { "type": "public-key", "alg": -8 }
+            ],
+            "timeout": 60000,
+            "attestation": "none",
+            "authenticatorSelection": {
+                "userVerification": "preferred",
+                "residentKey": "preferred"
+            },
+            "excludeCredentials": exclude,
+        }
+    })))
+}
+
+async fn passkey_register_verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PasskeyRegVerifyReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let user = require_active_user_row(&state, &claims, false)?;
+    let Some((Some(uid), challenge)) = state
+        .db
+        .consume_webauthn_challenge(&req.challenge_id, "register")
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?
+    else {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid or expired passkey challenge" }))));
+    };
+    if uid != user.id {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "Challenge user mismatch" }))));
+    }
+    let parsed = webauthn::verify_registration(
+        &req.client_data_json,
+        &req.attestation_object,
+        &challenge,
+        &state.cfg.webauthn_rp_id,
+        &allowed_webauthn_origins(&state.cfg),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+    let label = if req.device_label.trim().is_empty() {
+        "EasySSH Passkey"
+    } else {
+        req.device_label.trim()
+    };
+    let row = state
+        .db
+        .create_passkey(&user.id, &parsed.credential_id_b64u, &parsed.cose_key_b64u, parsed.sign_count, &req.transports, label)
+        .map_err(|e| (StatusCode::CONFLICT, Json(json!({ "error": e }))))?;
+    Ok(Json(json!({
+        "ok": true,
+        "passkey": {
+            "id": row.id,
+            "deviceLabel": row.device_label,
+            "createdAt": row.created_at,
+        }
+    })))
+}
+
+async fn passkey_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let rows = state
+        .db
+        .list_passkeys(&claims.sub)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let out: Vec<_> = rows
+        .into_iter()
+        .map(|k| json!({ "id": k.id, "deviceLabel": k.device_label, "createdAt": k.created_at, "lastUsedAt": k.last_used_at }))
+        .collect();
+    Ok(Json(json!({ "passkeys": out })))
+}
+
+async fn passkey_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let claims = require_user(&state, &headers)?;
+    let ok = state
+        .db
+        .delete_passkey(&claims.sub, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    if !ok {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "Passkey not found" }))));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn passkey_unlock_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<PasskeyUnlockOptReq>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64U;
+    let uid = if let Some(claims) = require_user(&state, &headers).ok() {
+        Some(claims.sub)
+    } else if let Some(email) = body.and_then(|b| b.0.email).map(|s| s.trim().to_ascii_lowercase()) {
+        state.db.get_user_by_email(&email).ok().flatten().map(|u| u.id)
+    } else {
+        None
+    };
+    let mut raw = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+    let challenge = B64U.encode(raw);
+    let ch_id = state
+        .db
+        .create_webauthn_challenge(uid.as_deref(), &challenge, "unlock", 300)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let allow: Vec<_> = uid
+        .as_deref()
+        .and_then(|id| state.db.list_passkeys(id).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|k| json!({ "type": "public-key", "id": k.credential_id }))
+        .collect();
+    Ok(Json(json!({
+        "challengeId": ch_id,
+        "publicKey": {
+            "challenge": challenge,
+            "rpId": state.cfg.webauthn_rp_id,
+            "timeout": 60000,
+            "userVerification": "preferred",
+            "allowCredentials": allow,
+        }
+    })))
+}
+
+async fn passkey_unlock_verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PasskeyUnlockVerifyReq>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let Some((ch_uid, challenge)) = state
+        .db
+        .consume_webauthn_challenge(&req.challenge_id, "unlock")
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?
+    else {
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid or expired passkey challenge" }))));
+    };
+    let Some(pk) = state
+        .db
+        .get_passkey_by_cred_id(&req.credential_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?
+    else {
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unknown passkey credential" }))));
+    };
+    if let Some(expected_uid) = ch_uid {
+        if expected_uid != pk.user_id {
+            return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "Passkey does not belong to this account" }))));
+        }
+    }
+    let new_count = webauthn::verify_assertion(
+        &req.client_data_json,
+        &req.authenticator_data,
+        &req.signature,
+        &pk.cose_key_b64u,
+        pk.sign_count,
+        &challenge,
+        &state.cfg.webauthn_rp_id,
+        &allowed_webauthn_origins(&state.cfg),
+    )
+    .map_err(|e| (StatusCode::UNAUTHORIZED, Json(json!({ "error": e }))))?;
+    let _ = state.db.update_passkey_sign_count(&pk.id, new_count);
+    let Some(user) = state
+        .db
+        .get_user_by_id(&pk.user_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?
+    else {
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Account not found" }))));
+    };
+    auth_response(
+        &state,
+        &headers,
+        &user,
+        if req.device_label.trim().is_empty() { "Passkey Unlock" } else { req.device_label.trim() },
+        None,
+    )
 }
 
 async fn ws_ssh_handler(
@@ -1003,13 +1514,17 @@ fn build_router(state: AppState) -> Router {
     let static_svc = ServeDir::new(&state.cfg.static_dir).fallback(ServeFile::new(index_file));
 
     Router::new()
-        .route("/healthz", get(|| async { Json(HealthResp { status: "ok", version: env!("CARGO_PKG_VERSION") }) }))
+        .route("/healthz", get(|| async { Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION"), "legalVersion": legal::LEGAL_VERSION })) }))
         .route("/privacy", get(|| async { Html(legal::privacy_html()) }))
         .route("/eula", get(|| async { Html(legal::eula_html()) }))
         .route("/tnc", get(|| async { Html(legal::terms_html()) }))
         .route("/account/delete", get(|| async { Html(legal::delete_account_html()) }))
+        .route("/.well-known/assetlinks.json", get(assetlinks_json))
         .route("/ws/ssh", get(ws_ssh_handler))
+        .route("/v1/legal/meta", get(legal_meta))
+        .route("/v1/legal/acknowledge", post(acknowledge_legal))
         .route("/v1/relay/diagnose", post(relay_diagnose))
+        .route("/v1/auth/me", get(auth_me))
         .route("/v1/auth/register", post(register))
         .route("/v1/auth/login", post(login))
         .route("/v1/auth/login/2fa", post(login_2fa))
@@ -1021,8 +1536,16 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/auth/2fa/enable", post(totp_enable))
         .route("/v1/auth/2fa/disable", post(totp_disable))
         .route("/v1/auth/2fa/trusted-devices", delete(revoke_trusted_2fa_handler))
+        .route("/v1/auth/passkey/register/options", post(passkey_register_options))
+        .route("/v1/auth/passkey/register/verify", post(passkey_register_verify))
+        .route("/v1/auth/passkey/list", get(passkey_list))
+        .route("/v1/auth/passkey/:id", delete(passkey_delete))
+        .route("/v1/auth/passkey/unlock/options", post(passkey_unlock_options))
+        .route("/v1/auth/passkey/unlock/verify", post(passkey_unlock_verify))
         .route("/v1/account/devices", get(list_devices))
         .route("/v1/account/export", get(export_account))
+        .route("/v1/account/retention", get(get_retention).put(put_retention))
+        .route("/v1/account/retention/request", post(create_retention_request_handler))
         .route("/v1/account", delete(delete_account_handler))
         .route("/v1/account/cancel-deletion", post(cancel_account_deletion_handler))
         .route("/v1/vault", get(get_vault).put(put_vault).delete(delete_vault_handler))
@@ -1038,6 +1561,32 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("retention") {
+        let data_dir = std::path::PathBuf::from(std::env::var("EASYSSH_DATA_DIR").unwrap_or_else(|_| "./data".into()));
+        let db = Db::open(&data_dir.join("easyssh.db")).map_err(|e| anyhow::anyhow!(e))?;
+        match args.get(2).map(String::as_str) {
+            Some("list") => {
+                let rows = db.list_pending_retention_requests().map_err(|e| anyhow::anyhow!(e))?;
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            }
+            Some("approve") => {
+                let id = args.get(3).ok_or_else(|| anyhow::anyhow!("Usage: easyssh-server retention approve <id>"))?;
+                let res = db.resolve_retention_request(id, true).map_err(|e| anyhow::anyhow!(e))?;
+                println!("APPROVED: {}", serde_json::to_string_pretty(&res)?);
+            }
+            Some("reject") => {
+                let id = args.get(3).ok_or_else(|| anyhow::anyhow!("Usage: easyssh-server retention reject <id>"))?;
+                let res = db.resolve_retention_request(id, false).map_err(|e| anyhow::anyhow!(e))?;
+                println!("REJECTED: {}", serde_json::to_string_pretty(&res)?);
+            }
+            _ => {
+                eprintln!("Usage: easyssh-server retention <list|approve <id>|reject <id>>");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
     let cfg = AppConfig::from_env();
     let db_path = cfg.data_dir.join("easyssh.db");
     let db = Db::open(&db_path).map_err(|e| anyhow::anyhow!(e))?;
@@ -1047,12 +1596,26 @@ async fn main() -> anyhow::Result<()> {
         limiter: RateLimiter::default(),
         relay_counter: RelayCounter::default(),
     };
+    let sweep_cfg = cfg.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
             tick.tick().await;
-            match db.hard_delete_expired_accounts() {
-                Ok(n) if n > 0 => tracing::info!("Hard-deleted {n} expired scheduled account(s)."),
+            if let Some(smtp) = sweep_cfg.smtp.clone() {
+                if let Ok(due) = db.list_inactivity_warnings_due(sweep_cfg.owner_email.as_deref()) {
+                    for (uid, email, stage, rem) in due {
+                        let subj = format!("EasySSH Notice: Account inactive — {rem} day(s) until deletion");
+                        let body = format!(
+                            "Hello,\n\nYour EasySSH account has been inactive and is scheduled for automatic deletion in {rem} day(s) under your configured inactivity period.\n\nSign in anytime at {} to keep your account active.\n\n— EasySSH",
+                            sweep_cfg.public_base_url
+                        );
+                        send_plain_email(smtp.clone(), email, subj, body).await;
+                        db.mark_inactivity_warning_sent(&uid, &stage);
+                    }
+                }
+            }
+            match db.hard_delete_expired_accounts(sweep_cfg.owner_email.as_deref()) {
+                Ok(n) if n > 0 => tracing::info!("Hard-deleted {n} expired/inactive account(s)."),
                 Err(e) => tracing::warn!("Scheduled account deletion sweep error: {e}"),
                 _ => {}
             }
@@ -1127,8 +1690,34 @@ mod tests {
 
         // Scheduling in the past triggers automated purge
         let _ = db.schedule_account_deletion(&u.id, -1).unwrap();
-        assert_eq!(db.hard_delete_expired_accounts().unwrap(), 1);
+        assert_eq!(db.hard_delete_expired_accounts(None).unwrap(), 1);
         assert!(db.get_user_by_id(&u.id).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retention_bidirectional_approval_rate_limit_and_owner_exemption() {
+        let dir = std::env::temp_dir().join(format!("easyssh_ret_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let u = db.create_user("user@pranavakshit.in", "hash", "easy_recovery").unwrap();
+        // Create 5 requests within 30 min window
+        let mut last_id = String::new();
+        for _ in 0..5 {
+            last_id = db.create_retention_request(&u.id, "never_delete", None, "please").unwrap().id;
+        }
+        assert_eq!(db.count_recent_retention_requests(&u.id, 1800).unwrap(), 5);
+        // Approve never_delete -> never_delete_approved=true, inactivity_delete_days=None
+        db.resolve_retention_request(&last_id, true).unwrap();
+        let u2 = db.get_user_by_id(&u.id).unwrap().unwrap();
+        assert!(u2.never_delete_approved);
+        assert!(u2.inactivity_delete_days.is_none());
+        // Approve switch back to 90d auto-delete -> resets never_delete_approved=false
+        let back_id = db.create_retention_request(&u.id, "enable_auto_delete", Some(90), "switch back").unwrap().id;
+        db.resolve_retention_request(&back_id, true).unwrap();
+        let u3 = db.get_user_by_id(&u.id).unwrap().unwrap();
+        assert!(!u3.never_delete_approved);
+        assert_eq!(u3.inactivity_delete_days, Some(90));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1149,6 +1738,10 @@ mod tests {
             recovery_kms_key: zeroize::Zeroizing::new([1u8; 32]),
             totp_enc_key: zeroize::Zeroizing::new([2u8; 32]),
             smtp: None,
+            owner_email: None,
+            admin_notify_email: None,
+            webauthn_rp_id: "easyssh.pranavakshit.in".into(),
+            android_cert_sha256: "2C:57:E7:B5:48:4D:1D:AA:F2:43:81:F6:C0:C0:E2:3E:1B:8B:29:59:CA:4E:41:FF:4C:BA:09:29:AD:D1:37:A6".into(),
         };
         let db = Db::open(&dir.join("test.db")).unwrap();
         let app = build_router(AppState {

@@ -26,6 +26,10 @@ pub struct AppConfig {
     pub recovery_kms_key: Zeroizing<[u8; 32]>,
     pub totp_enc_key: Zeroizing<[u8; 32]>,
     pub smtp: Option<SmtpConfig>,
+    pub owner_email: Option<String>,
+    pub admin_notify_email: Option<String>,
+    pub webauthn_rp_id: String,
+    pub android_cert_sha256: String,
 }
 
 fn decode_32_key(raw: &str, name: &str) -> [u8; 32] {
@@ -114,6 +118,29 @@ impl AppConfig {
             Err(_) => panic!("TOTP_ENCRYPTION_KEY is required"),
         };
 
+        let owner_email = std::env::var("OWNER_EMAIL")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.contains('@'));
+        let admin_notify_email = std::env::var("ADMIN_NOTIFY_EMAIL")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.contains('@'))
+            .or_else(|| owner_email.clone());
+        let webauthn_rp_id = std::env::var("WEBAUTHN_RP_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "easyssh.pranavakshit.in".to_string());
+        let android_cert_sha256 = std::env::var("ANDROID_CERT_SHA256")
+            .ok()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                "2C:57:E7:B5:48:4D:1D:AA:F2:43:81:F6:C0:C0:E2:3E:1B:8B:29:59:CA:4E:41:FF:4C:BA:09:29:AD:D1:37:A6"
+                    .to_string()
+            });
+
         fs::create_dir_all(&data_dir).expect("failed creating data_dir");
 
         Self {
@@ -128,7 +155,18 @@ impl AppConfig {
             recovery_kms_key,
             totp_enc_key,
             smtp,
+            owner_email,
+            admin_notify_email,
+            webauthn_rp_id,
+            android_cert_sha256,
         }
+    }
+
+    pub fn is_owner_email(&self, email: &str) -> bool {
+        self.owner_email
+            .as_deref()
+            .map(|o| o.eq_ignore_ascii_case(email.trim()))
+            .unwrap_or(false)
     }
 
     pub fn is_origin_allowed(&self, origin: &str) -> bool {

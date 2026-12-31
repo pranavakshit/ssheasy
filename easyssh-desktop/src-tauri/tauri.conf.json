@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://easyssh.pranavakshit.in wss://easyssh.pranavakshit.in"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost https://easyssh.pranavakshit.in wss://easyssh.pranavakshit.in https://api.pranavakshit.in wss://api.pranavakshit.in ws://127.0.0.1:*"
     }
   },
   "bundle": {

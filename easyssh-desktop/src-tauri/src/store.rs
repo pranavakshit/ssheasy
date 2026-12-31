@@ -1,7 +1,10 @@
 use crate::dpapi;
 use chrono::Utc;
 use easyssh_core::known_hosts::KnownHostsStore;
-use easyssh_core::models::{AppPreferences, ConnectionProfile, KnownHostEntry, StoredKeyBlob};
+use easyssh_core::models::{
+    merge_custom_env_tags, normalize_custom_env_tag, validate_custom_env_tags, AppPreferences,
+    ConnectionProfile, CustomEnvTag, CustomTagColor, KnownHostEntry, StoredKeyBlob,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use base64::{engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD}, Engine};
@@ -64,6 +67,8 @@ pub struct RecycleBinItem {
     pub detail: String,
     pub deleted_at: String,
     pub days_remaining: i64,
+    #[serde(default)]
+    pub stage: String, // "recycle_bin" (0..=30d) | "archive" (31..=180d)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,20 +376,23 @@ impl AppStore {
     }
 
     fn prune_expired_tombstones_locked(&self, guard: &mut StoreInner) {
-        let cutoff = Utc::now() - chrono::Duration::days(30);
-        let purge_cut = Utc::now() - chrono::Duration::days(60);
+        // Day 0..=30: Recycle Bin (self-service restore/purge)
+        // Day 31..=180: Extended Archive (restore or permanent wipe by request)
+        // Day 181+: permanently purged
+        let archive_purge_cut = Utc::now() - chrono::Duration::days(180);
+        let drop_cut = Utc::now() - chrono::Duration::days(210);
         let mut to_scrub_secrets: Vec<String> = Vec::new();
         guard.state.profiles.retain(|p| {
             if !p.deleted {
                 return true;
             }
             let ts = p.deleted_at.unwrap_or(p.updated_at);
-            ts > purge_cut
+            ts > drop_cut
         });
         for p in &mut guard.state.profiles {
             if p.deleted && !p.purged {
                 let ts = p.deleted_at.unwrap_or(p.updated_at);
-                if ts <= cutoff {
+                if ts <= archive_purge_cut {
                     p.purged = true;
                     to_scrub_secrets.push(p.id.clone());
                 }
@@ -404,7 +412,7 @@ impl AppStore {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or_else(Utc::now);
-            dt > purge_cut
+            dt > drop_cut
         });
         for k in &mut guard.state.keys {
             if k.deleted && !k.purged {
@@ -415,7 +423,7 @@ impl AppStore {
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                     .map(|d| d.with_timezone(&Utc))
                     .unwrap_or_else(Utc::now);
-                if dt <= cutoff {
+                if dt <= archive_purge_cut {
                     k.purged = true;
                     k.private_pem_dpapi.clear();
                     k.public_key.clear();
@@ -667,13 +675,19 @@ impl AppStore {
             if p.deleted && !p.purged {
                 let dt = p.deleted_at.unwrap_or(p.updated_at);
                 let elapsed_days = (now - dt).num_days().max(0);
+                let (stage, rem) = if elapsed_days <= 30 {
+                    ("recycle_bin", (30 - elapsed_days).max(0))
+                } else {
+                    ("archive", (180 - elapsed_days).max(0))
+                };
                 out.push(RecycleBinItem {
                     kind: "profile".to_string(),
                     id: p.id.clone(),
                     name: p.name.clone(),
                     detail: format!("{}@{}:{}", p.username, p.host, p.port),
                     deleted_at: dt.to_rfc3339(),
-                    days_remaining: (30 - elapsed_days).max(0),
+                    days_remaining: rem,
+                    stage: stage.to_string(),
                 });
             }
         }
@@ -687,13 +701,19 @@ impl AppStore {
                     .map(|d| d.with_timezone(&Utc))
                     .unwrap_or(now);
                 let elapsed_days = (now - dt).num_days().max(0);
+                let (stage, rem) = if elapsed_days <= 30 {
+                    ("recycle_bin", (30 - elapsed_days).max(0))
+                } else {
+                    ("archive", (180 - elapsed_days).max(0))
+                };
                 out.push(RecycleBinItem {
                     kind: "key".to_string(),
                     id: k.id.clone(),
                     name: k.name.clone(),
                     detail: k.key_type.clone(),
                     deleted_at: dt.to_rfc3339(),
-                    days_remaining: (30 - elapsed_days).max(0),
+                    days_remaining: rem,
+                    stage: stage.to_string(),
                 });
             }
         }
@@ -726,11 +746,58 @@ impl AppStore {
         self.inner.lock().unwrap().state.preferences.clone()
     }
 
-    pub fn save_preferences(&self, prefs: AppPreferences) -> Result<AppPreferences, String> {
+    pub fn save_preferences(&self, mut prefs: AppPreferences) -> Result<AppPreferences, String> {
+        prefs.custom_env_tags = validate_custom_env_tags(&prefs.custom_env_tags)?;
         let mut guard = self.inner.lock().unwrap();
+        let tags_changed = guard.state.preferences.custom_env_tags != prefs.custom_env_tags;
         guard.state.preferences = prefs.clone();
+        if tags_changed {
+            self.touch_local_change_locked(&mut guard);
+        }
         self.save_locked(&guard)?;
         Ok(prefs)
+    }
+
+    pub fn add_custom_env_tag(&self, raw_name: &str, raw_color: &str) -> Result<AppPreferences, String> {
+        let name = normalize_custom_env_tag(raw_name)?;
+        let color = CustomTagColor::parse_strict(raw_color)?;
+        let mut guard = self.inner.lock().unwrap();
+        let mut tags = guard.state.preferences.custom_env_tags.clone();
+        tags.push(CustomEnvTag { name, color });
+        guard.state.preferences.custom_env_tags = validate_custom_env_tags(&tags)?;
+        self.touch_local_change_locked(&mut guard);
+        let out = guard.state.preferences.clone();
+        self.save_locked(&guard)?;
+        Ok(out)
+    }
+
+    /// Removes a custom tag (built-ins rejected), freeing its swatch color and reassigning
+    /// any matching non-purged hosts to `"none"` without deleting those hosts.
+    pub fn delete_custom_env_tag(&self, raw_name: &str) -> Result<(AppPreferences, usize), String> {
+        let name = normalize_custom_env_tag(raw_name)?;
+        let mut guard = self.inner.lock().unwrap();
+        let before = guard.state.preferences.custom_env_tags.len();
+        guard
+            .state
+            .preferences
+            .custom_env_tags
+            .retain(|t| !t.name.eq_ignore_ascii_case(&name));
+        if guard.state.preferences.custom_env_tags.len() == before {
+            return Err("Custom tag not found.".to_string());
+        }
+        let mut moved = 0usize;
+        let now = Utc::now();
+        for p in &mut guard.state.profiles {
+            if !p.purged && p.env_tag.eq_ignore_ascii_case(&name) {
+                p.env_tag = "none".to_string();
+                p.updated_at = now;
+                moved += 1;
+            }
+        }
+        self.touch_local_change_locked(&mut guard);
+        let out = guard.state.preferences.clone();
+        self.save_locked(&guard)?;
+        Ok((out, moved))
     }
 
     pub fn get_auth_tokens(&self) -> StoredAuthTokens {
@@ -997,6 +1064,15 @@ impl AppStore {
                 }
             }
         }
+        if let Some(prefs_val) = v.get("preferences") {
+            if let Ok(incoming_prefs) = serde_json::from_value::<AppPreferences>(prefs_val.clone()) {
+                let merged_tags = merge_custom_env_tags(&[], &incoming_prefs.custom_env_tags);
+                guard.state.preferences = AppPreferences {
+                    custom_env_tags: merged_tags,
+                    ..incoming_prefs
+                };
+            }
+        }
         self.prune_expired_tombstones_locked(&mut guard);
         guard.state.sync_meta.last_synced_hash = Some(hash);
         guard.state.sync_meta.last_synced_cloud_version = Some(cloud_version);
@@ -1122,6 +1198,18 @@ impl AppStore {
                 } else {
                     guard.state.known_hosts.push(kh);
                 }
+            }
+        }
+        if let Some(prefs_val) = v.get("preferences") {
+            if let Ok(incoming_prefs) = serde_json::from_value::<AppPreferences>(prefs_val.clone()) {
+                let merged_tags = merge_custom_env_tags(
+                    &guard.state.preferences.custom_env_tags,
+                    &incoming_prefs.custom_env_tags,
+                );
+                guard.state.preferences = AppPreferences {
+                    custom_env_tags: merged_tags,
+                    ..incoming_prefs
+                };
             }
         }
         self.prune_expired_tombstones_locked(&mut guard);

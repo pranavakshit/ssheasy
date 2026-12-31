@@ -23,6 +23,38 @@ pub struct UserRow {
     pub created_at: String,
     pub deletion_requested_at: Option<String>,
     pub deletion_scheduled_at: Option<String>,
+    pub last_activity_at: String,
+    pub inactivity_delete_days: Option<i64>,
+    pub never_delete_approved: bool,
+    pub accepted_legal_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyRow {
+    pub id: String,
+    pub user_id: String,
+    pub credential_id: String,
+    pub cose_key_b64u: String,
+    pub sign_count: u32,
+    pub transports: String,
+    pub device_label: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionRequestRow {
+    pub id: String,
+    pub user_id: String,
+    pub user_email: Option<String>,
+    pub kind: String,
+    pub target_days: Option<i64>,
+    pub note: String,
+    pub status: String,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,23 +162,73 @@ impl Db {
                  created_at TEXT NOT NULL,
                  expires_at TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_trusted_2fa_user ON trusted_2fa_devices(user_id);",
+             CREATE INDEX IF NOT EXISTS idx_trusted_2fa_user ON trusted_2fa_devices(user_id);
+             CREATE TABLE IF NOT EXISTS passkeys (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 credential_id TEXT NOT NULL UNIQUE,
+                 cose_key_b64u TEXT NOT NULL,
+                 sign_count INTEGER NOT NULL DEFAULT 0,
+                 transports TEXT NOT NULL DEFAULT '',
+                 device_label TEXT NOT NULL DEFAULT 'Passkey',
+                 created_at TEXT NOT NULL,
+                 last_used_at TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);
+             CREATE TABLE IF NOT EXISTS webauthn_challenges (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT,
+                 challenge_b64u TEXT NOT NULL,
+                 purpose TEXT NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS retention_requests (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 kind TEXT NOT NULL,
+                 target_days INTEGER,
+                 note TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'pending',
+                 created_at TEXT NOT NULL,
+                 resolved_at TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_ret_req_user_time ON retention_requests(user_id, created_at DESC);
+             CREATE TABLE IF NOT EXISTS inactivity_warnings (
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 stage TEXT NOT NULL,
+                 sent_at TEXT NOT NULL,
+                 PRIMARY KEY (user_id, stage)
+             );",
         )
         .map_err(|e| format!("Schema init failed: {e}"))?;
-        for col in ["deletion_requested_at", "deletion_scheduled_at"] {
+        let existing: Vec<String> = {
             let mut stmt = conn
                 .prepare("PRAGMA table_info(users)")
                 .map_err(|e| format!("Column probe failed: {e}"))?;
-            let existing: Vec<String> = stmt
+            let x = stmt
                 .query_map([], |r| r.get::<_, String>(1))
                 .map_err(|e| format!("Column list failed: {e}"))?
                 .filter_map(Result::ok)
                 .collect();
+            x
+        };
+        for (col, ddl) in [
+            ("deletion_requested_at", "TEXT"),
+            ("deletion_scheduled_at", "TEXT"),
+            ("last_activity_at", "TEXT"),
+            ("inactivity_delete_days", "INTEGER DEFAULT 365"),
+            ("never_delete_approved", "INTEGER NOT NULL DEFAULT 0"),
+            ("accepted_legal_version", "TEXT"),
+        ] {
             if !existing.iter().any(|c| c == col) {
-                conn.execute(&format!("ALTER TABLE users ADD COLUMN {col} TEXT"), [])
+                conn.execute(&format!("ALTER TABLE users ADD COLUMN {col} {ddl}"), [])
                     .map_err(|e| format!("Alter users.{col} failed: {e}"))?;
             }
         }
+        let _ = conn.execute(
+            "UPDATE users SET last_activity_at = created_at WHERE last_activity_at IS NULL OR last_activity_at = ''",
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -157,7 +239,7 @@ impl Db {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO users (id, email, password_hash, recovery_mode, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO users (id, email, password_hash, recovery_mode, created_at, last_activity_at, inactivity_delete_days, never_delete_approved) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 365, 0)",
             params![id, email, password_hash, recovery_mode, now],
         )
         .map_err(|e| {
@@ -175,31 +257,46 @@ impl Db {
             totp_enabled: false,
             last_totp_step: 0,
             recovery_mode: recovery_mode.to_string(),
-            created_at: now,
+            created_at: now.clone(),
             deletion_requested_at: None,
             deletion_scheduled_at: None,
+            last_activity_at: now,
+            inactivity_delete_days: Some(365),
+            never_delete_approved: false,
+            accepted_legal_version: None,
+        })
+    }
+
+    fn map_user_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
+        let created_at: String = r.get(7)?;
+        let last_activity_at: String = r
+            .get::<_, Option<String>>(10)?
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| created_at.clone());
+        Ok(UserRow {
+            id: r.get(0)?,
+            email: r.get(1)?,
+            password_hash: r.get(2)?,
+            totp_secret_enc: r.get(3)?,
+            totp_enabled: r.get::<_, i64>(4)? != 0,
+            last_totp_step: r.get(5)?,
+            recovery_mode: r.get(6)?,
+            created_at,
+            deletion_requested_at: r.get(8)?,
+            deletion_scheduled_at: r.get(9)?,
+            last_activity_at,
+            inactivity_delete_days: r.get(11)?,
+            never_delete_approved: r.get::<_, Option<i64>>(12)?.unwrap_or(0) != 0,
+            accepted_legal_version: r.get(13)?,
         })
     }
 
     pub fn get_user_by_email(&self, email: &str) -> Result<Option<UserRow>, String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, email, password_hash, totp_secret_enc, totp_enabled, last_totp_step, recovery_mode, created_at, deletion_requested_at, deletion_scheduled_at FROM users WHERE email=?1",
+            "SELECT id, email, password_hash, totp_secret_enc, totp_enabled, last_totp_step, recovery_mode, created_at, deletion_requested_at, deletion_scheduled_at, last_activity_at, inactivity_delete_days, never_delete_approved, accepted_legal_version FROM users WHERE email=?1",
             params![email],
-            |r| {
-                Ok(UserRow {
-                    id: r.get(0)?,
-                    email: r.get(1)?,
-                    password_hash: r.get(2)?,
-                    totp_secret_enc: r.get(3)?,
-                    totp_enabled: r.get::<_, i64>(4)? != 0,
-                    last_totp_step: r.get(5)?,
-                    recovery_mode: r.get(6)?,
-                    created_at: r.get(7)?,
-                    deletion_requested_at: r.get(8)?,
-                    deletion_scheduled_at: r.get(9)?,
-                })
-            },
+            Self::map_user_row,
         )
         .optional()
         .map_err(|e| e.to_string())
@@ -208,22 +305,9 @@ impl Db {
     pub fn get_user_by_id(&self, id: &str) -> Result<Option<UserRow>, String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, email, password_hash, totp_secret_enc, totp_enabled, last_totp_step, recovery_mode, created_at, deletion_requested_at, deletion_scheduled_at FROM users WHERE id=?1",
+            "SELECT id, email, password_hash, totp_secret_enc, totp_enabled, last_totp_step, recovery_mode, created_at, deletion_requested_at, deletion_scheduled_at, last_activity_at, inactivity_delete_days, never_delete_approved, accepted_legal_version FROM users WHERE id=?1",
             params![id],
-            |r| {
-                Ok(UserRow {
-                    id: r.get(0)?,
-                    email: r.get(1)?,
-                    password_hash: r.get(2)?,
-                    totp_secret_enc: r.get(3)?,
-                    totp_enabled: r.get::<_, i64>(4)? != 0,
-                    last_totp_step: r.get(5)?,
-                    recovery_mode: r.get(6)?,
-                    created_at: r.get(7)?,
-                    deletion_requested_at: r.get(8)?,
-                    deletion_scheduled_at: r.get(9)?,
-                })
-            },
+            Self::map_user_row,
         )
         .optional()
         .map_err(|e| e.to_string())
@@ -658,9 +742,409 @@ impl Db {
         Ok(())
     }
 
-    pub fn hard_delete_expired_accounts(&self) -> Result<usize, String> {
+    pub fn touch_user_activity(&self, user_id: &str) {
         let now = Utc::now();
-        let pending: Vec<(String, String)> = {
+        let conn = self.conn.lock().unwrap();
+        let current: Option<String> = conn
+            .query_row("SELECT last_activity_at FROM users WHERE id=?1", params![user_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        let should_update = match current.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
+            Some(dt) => (now - dt.with_timezone(&Utc)).num_seconds() >= 3600,
+            None => true,
+        };
+        if should_update {
+            let _ = conn.execute(
+                "UPDATE users SET last_activity_at=?1 WHERE id=?2",
+                params![now.to_rfc3339(), user_id],
+            );
+            let _ = conn.execute("DELETE FROM inactivity_warnings WHERE user_id=?1", params![user_id]);
+        }
+    }
+
+    pub fn set_accepted_legal_version(&self, user_id: &str, version: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE users SET accepted_legal_version=?1 WHERE id=?2",
+            params![version, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_inactivity_delete_days(&self, user_id: &str, days: Option<i64>) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE users SET inactivity_delete_days=?1 WHERE id=?2",
+            params![days, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = conn.execute("DELETE FROM inactivity_warnings WHERE user_id=?1", params![user_id]);
+        Ok(())
+    }
+
+    pub fn set_never_delete_approved(&self, user_id: &str, approved: bool, days: Option<i64>) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE users SET never_delete_approved=?1, inactivity_delete_days=?2 WHERE id=?3",
+            params![if approved { 1i64 } else { 0i64 }, days, user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = conn.execute("DELETE FROM inactivity_warnings WHERE user_id=?1", params![user_id]);
+        Ok(())
+    }
+
+    pub fn count_recent_retention_requests(&self, user_id: &str, window_secs: i64) -> Result<i64, String> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(window_secs)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let rows: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT created_at FROM retention_requests WHERE user_id=?1")
+                .map_err(|e| e.to_string())?;
+            let x = stmt
+                .query_map(params![user_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            x
+        };
+        let cut_dt = chrono::DateTime::parse_from_rfc3339(&cutoff).ok().map(|d| d.with_timezone(&Utc));
+        let count = rows
+            .into_iter()
+            .filter(|s| {
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .ok()
+                    .map(|d| Some(d.with_timezone(&Utc)) >= cut_dt)
+                    .unwrap_or(false)
+            })
+            .count() as i64;
+        Ok(count)
+    }
+
+    pub fn create_retention_request(
+        &self,
+        user_id: &str,
+        kind: &str,
+        target_days: Option<i64>,
+        note: &str,
+    ) -> Result<RetentionRequestRow, String> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO retention_requests (id, user_id, kind, target_days, note, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            params![id, user_id, kind, target_days, note, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(RetentionRequestRow {
+            id,
+            user_id: user_id.to_string(),
+            user_email: None,
+            kind: kind.to_string(),
+            target_days,
+            note: note.to_string(),
+            status: "pending".to_string(),
+            created_at: now,
+            resolved_at: None,
+        })
+    }
+
+    pub fn list_retention_requests_for_user(&self, user_id: &str) -> Result<Vec<RetentionRequestRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, user_id, kind, target_days, note, status, created_at, resolved_at FROM retention_requests WHERE user_id=?1 ORDER BY created_at DESC LIMIT 20")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(RetentionRequestRow {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    user_email: None,
+                    kind: r.get(2)?,
+                    target_days: r.get(3)?,
+                    note: r.get(4)?,
+                    status: r.get(5)?,
+                    created_at: r.get(6)?,
+                    resolved_at: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn list_pending_retention_requests(&self) -> Result<Vec<RetentionRequestRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT rr.id, rr.user_id, u.email, rr.kind, rr.target_days, rr.note, rr.status, rr.created_at, rr.resolved_at FROM retention_requests rr JOIN users u ON u.id = rr.user_id WHERE rr.status='pending' ORDER BY rr.created_at ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(RetentionRequestRow {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    user_email: Some(r.get(2)?),
+                    kind: r.get(3)?,
+                    target_days: r.get(4)?,
+                    note: r.get(5)?,
+                    status: r.get(6)?,
+                    created_at: r.get(7)?,
+                    resolved_at: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn resolve_retention_request(&self, request_id: &str, approve: bool) -> Result<RetentionRequestRow, String> {
+        let req = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id, user_id, kind, target_days, note, status, created_at, resolved_at FROM retention_requests WHERE id=?1",
+                params![request_id],
+                |r| {
+                    Ok(RetentionRequestRow {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        user_email: None,
+                        kind: r.get(2)?,
+                        target_days: r.get(3)?,
+                        note: r.get(4)?,
+                        status: r.get(5)?,
+                        created_at: r.get(6)?,
+                        resolved_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Retention request not found".to_string())?
+        };
+        let now = Utc::now().to_rfc3339();
+        let new_status = if approve { "approved" } else { "rejected" };
+        if approve {
+            match req.kind.as_str() {
+                "never_delete" => self.set_never_delete_approved(&req.user_id, true, None)?,
+                "enable_auto_delete" => {
+                    let days = req.target_days.unwrap_or(365).clamp(30, 365);
+                    self.set_never_delete_approved(&req.user_id, false, Some(days))?;
+                }
+                "restore" => self.cancel_account_deletion(&req.user_id)?,
+                "permanent_wipe" => self.hard_delete_account(&req.user_id)?,
+                _ => return Err("Unsupported retention request kind".to_string()),
+            }
+        }
+        if !(approve && req.kind == "permanent_wipe") {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE retention_requests SET status=?1, resolved_at=?2 WHERE id=?3",
+                params![new_status, now, request_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(RetentionRequestRow {
+            status: new_status.to_string(),
+            resolved_at: Some(now),
+            ..req
+        })
+    }
+
+    // ─── Passkeys (WebAuthn) ──────────────────────────────────────────────
+    pub fn create_webauthn_challenge(&self, user_id: Option<&str>, challenge_b64u: &str, purpose: &str, ttl_secs: i64) -> Result<String, String> {
+        let id = Uuid::new_v4().to_string();
+        let exp = Utc::now().timestamp() + ttl_secs;
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM webauthn_challenges WHERE expires_at < ?1", params![Utc::now().timestamp()]);
+        conn.execute(
+            "INSERT INTO webauthn_challenges (id, user_id, challenge_b64u, purpose, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, user_id, challenge_b64u, purpose, exp],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub fn consume_webauthn_challenge(&self, challenge_id: &str, expected_purpose: &str) -> Result<Option<(Option<String>, String)>, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let row: Option<(Option<String>, String, String, i64)> = tx
+            .query_row(
+                "SELECT user_id, challenge_b64u, purpose, expires_at FROM webauthn_challenges WHERE id=?1",
+                params![challenge_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let _ = tx.execute("DELETE FROM webauthn_challenges WHERE id=?1", params![challenge_id]);
+        tx.commit().map_err(|e| e.to_string())?;
+        let Some((uid, ch, purp, exp)) = row else {
+            return Ok(None);
+        };
+        if purp != expected_purpose || exp < Utc::now().timestamp() {
+            return Ok(None);
+        }
+        Ok(Some((uid, ch)))
+    }
+
+    pub fn create_passkey(
+        &self,
+        user_id: &str,
+        credential_id: &str,
+        cose_key_b64u: &str,
+        sign_count: u32,
+        transports: &str,
+        device_label: &str,
+    ) -> Result<PasskeyRow, String> {
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO passkeys (id, user_id, credential_id, cose_key_b64u, sign_count, transports, device_label, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, user_id, credential_id, cose_key_b64u, sign_count as i64, transports, device_label, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(PasskeyRow {
+            id,
+            user_id: user_id.to_string(),
+            credential_id: credential_id.to_string(),
+            cose_key_b64u: cose_key_b64u.to_string(),
+            sign_count,
+            transports: transports.to_string(),
+            device_label: device_label.to_string(),
+            created_at: now,
+            last_used_at: None,
+        })
+    }
+
+    pub fn list_passkeys(&self, user_id: &str) -> Result<Vec<PasskeyRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, user_id, credential_id, cose_key_b64u, sign_count, transports, device_label, created_at, last_used_at FROM passkeys WHERE user_id=?1 ORDER BY created_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(PasskeyRow {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    credential_id: r.get(2)?,
+                    cose_key_b64u: r.get(3)?,
+                    sign_count: r.get::<_, i64>(4)? as u32,
+                    transports: r.get(5)?,
+                    device_label: r.get(6)?,
+                    created_at: r.get(7)?,
+                    last_used_at: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_passkey_by_cred_id(&self, credential_id: &str) -> Result<Option<PasskeyRow>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, user_id, credential_id, cose_key_b64u, sign_count, transports, device_label, created_at, last_used_at FROM passkeys WHERE credential_id=?1",
+            params![credential_id],
+            |r| {
+                Ok(PasskeyRow {
+                    id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    credential_id: r.get(2)?,
+                    cose_key_b64u: r.get(3)?,
+                    sign_count: r.get::<_, i64>(4)? as u32,
+                    transports: r.get(5)?,
+                    device_label: r.get(6)?,
+                    created_at: r.get(7)?,
+                    last_used_at: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn update_passkey_sign_count(&self, id: &str, new_count: u32) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE passkeys SET sign_count=?1, last_used_at=?2 WHERE id=?3",
+            params![new_count as i64, Utc::now().to_rfc3339(), id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_passkey(&self, user_id: &str, passkey_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute("DELETE FROM passkeys WHERE id=?1 AND user_id=?2", params![passkey_id, user_id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn list_inactivity_warnings_due(&self, owner_email: Option<&str>) -> Result<Vec<(String, String, String, i64)>, String> {
+        let now = Utc::now();
+        let users: Vec<(String, String, String, i64)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, email, COALESCE(last_activity_at, created_at), inactivity_delete_days FROM users WHERE deletion_scheduled_at IS NULL AND never_delete_approved=0 AND inactivity_delete_days IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let x = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+            x
+        };
+        let mut due = Vec::new();
+        for (uid, email, last_s, days) in users {
+            if owner_email.map(|o| o.eq_ignore_ascii_case(&email)).unwrap_or(false) {
+                continue;
+            }
+            let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(&last_s) else {
+                continue;
+            };
+            let elapsed_days = (now - last_dt.with_timezone(&Utc)).num_days();
+            let remaining = days - elapsed_days;
+            let thresholds: (i64, i64) = match days {
+                d if d >= 90 => (30, 7),
+                60 => (14, 3),
+                _ => (7, 1),
+            };
+            let stage = if remaining <= thresholds.1 && remaining > 0 {
+                Some("warn_final")
+            } else if remaining <= thresholds.0 && remaining > thresholds.1 {
+                Some("warn_early")
+            } else {
+                None
+            };
+            if let Some(st) = stage {
+                let conn = self.conn.lock().unwrap();
+                let sent: Option<String> = conn
+                    .query_row(
+                        "SELECT sent_at FROM inactivity_warnings WHERE user_id=?1 AND stage=?2",
+                        params![uid, st],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                if sent.is_none() {
+                    due.push((uid, email, st.to_string(), remaining.max(1)));
+                }
+            }
+        }
+        Ok(due)
+    }
+
+    pub fn mark_inactivity_warning_sent(&self, user_id: &str, stage: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO inactivity_warnings (user_id, stage, sent_at) VALUES (?1, ?2, ?3)",
+            params![user_id, stage, Utc::now().to_rfc3339()],
+        );
+    }
+
+    pub fn hard_delete_expired_accounts(&self, owner_email: Option<&str>) -> Result<usize, String> {
+        let now = Utc::now();
+        let scheduled: Vec<(String, String)> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn
                 .prepare("SELECT id, deletion_scheduled_at FROM users WHERE deletion_scheduled_at IS NOT NULL")
@@ -671,13 +1155,35 @@ impl Db {
             rows.filter_map(Result::ok).collect()
         };
         let mut deleted = 0usize;
-        for (uid, sched_str) in pending {
+        for (uid, sched_str) in scheduled {
             let is_due = chrono::DateTime::parse_from_rfc3339(&sched_str)
                 .map(|dt| dt.with_timezone(&Utc) <= now)
                 .unwrap_or(false);
             if is_due {
                 self.hard_delete_account(&uid)?;
                 deleted += 1;
+            }
+        }
+        // Inactive accounts not scheduled for deletion
+        let inactive: Vec<(String, String, String, i64)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, email, COALESCE(last_activity_at, created_at), inactivity_delete_days FROM users WHERE deletion_scheduled_at IS NULL AND never_delete_approved=0 AND inactivity_delete_days IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for (uid, email, last_s, days) in inactive {
+            if owner_email.map(|o| o.eq_ignore_ascii_case(&email)).unwrap_or(false) {
+                continue;
+            }
+            if let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(&last_s) {
+                if now - last_dt.with_timezone(&Utc) >= chrono::Duration::days(days) {
+                    self.hard_delete_account(&uid)?;
+                    deleted += 1;
+                }
             }
         }
         Ok(deleted)
@@ -694,6 +1200,10 @@ impl Db {
         tx.execute("DELETE FROM login_challenges WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM reset_tokens WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM trusted_2fa_devices WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM passkeys WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM webauthn_challenges WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM retention_requests WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM inactivity_warnings WHERE user_id=?1", params![user_id]).map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM users WHERE id=?1", params![user_id]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
