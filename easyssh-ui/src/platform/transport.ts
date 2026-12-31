@@ -29,11 +29,14 @@ import type {
   DiagnosticsResult,
   HandshakeProgress,
   KnownHostEntry,
+  LockCapabilities,
   MonitorSnapshot,
   OpenSessionResult,
   ProcessInfo,
   ProfileDraft,
+  RdpLaunchOptions,
   RecycleBinItem,
+  RemoteDesktopProbe,
   SecurityPosture,
   SftpListResult,
   StoredKeySummary,
@@ -41,6 +44,7 @@ import type {
   SystemdUnit,
   TestConnectResult,
   ThemeMode,
+  VncBridgeInfo,
 } from './types';
 import {
   clearWebInMemoryAndCache,
@@ -132,6 +136,17 @@ export interface EasySshTransport {
   stopLocalTunnel(tunnelId: string): Promise<void>;
   listActiveTunnels(): Promise<Array<{ tunnelId: string; sessionId: string; bindAddr: string; localPort: number; remoteHost: string; remotePort: number }>>;
   launchMstsc(localPort: number): Promise<void>;
+  rdProbe(sessionId: string): Promise<RemoteDesktopProbe>;
+  rdRunSetup(sessionId: string, osFamily: string): Promise<string>;
+  rdLaunchClient(localPort: number, opts: RdpLaunchOptions): Promise<string>;
+  vncStartBridge(localPort: number): Promise<VncBridgeInfo>;
+  vncStopBridge(bridgeId: string): Promise<void>;
+  stopTunnelsForSession(sessionId: string): Promise<void>;
+  pickShareFolder(): Promise<string | null>;
+  addCustomEnvTag(name: string, color: string): Promise<AppPreferences>;
+  deleteCustomEnvTag(name: string): Promise<[AppPreferences, number]>;
+  appLockCapabilities(): Promise<LockCapabilities>;
+  appLockVerifyOs(reason: string): Promise<boolean>;
   vaultGenerateRecoveryKey(): Promise<string>;
   vaultExportBackupFile(password: string): Promise<string>;
   vaultImportBackupFile(password: string, envelopeJson?: string): Promise<number>;
@@ -271,6 +286,17 @@ function createTauriTransport(): EasySshTransport {
     stopLocalTunnel: (tunnelId) => invoke('stop_local_tunnel', { tunnelId }),
     listActiveTunnels: () => invoke('list_active_tunnels'),
     launchMstsc: (localPort) => invoke('launch_mstsc', { localPort }),
+    rdProbe: (sessionId) => invoke('rd_probe', { sessionId }),
+    rdRunSetup: (sessionId, osFamily) => invoke('rd_run_setup', { sessionId, osFamily }),
+    rdLaunchClient: (localPort, opts) => invoke('rd_launch_client', { localPort, opts }),
+    vncStartBridge: (localPort) => invoke('vnc_start_bridge', { localPort }),
+    vncStopBridge: (bridgeId) => invoke('vnc_stop_bridge', { bridgeId }),
+    stopTunnelsForSession: (sessionId) => invoke('stop_tunnels_for_session', { sessionId }),
+    pickShareFolder: () => invoke('pick_share_folder'),
+    addCustomEnvTag: (name, color) => invoke('add_custom_env_tag', { name, color }),
+    deleteCustomEnvTag: (name) => invoke('delete_custom_env_tag', { name }),
+    appLockCapabilities: () => invoke('app_lock_capabilities'),
+    appLockVerifyOs: (reason) => invoke('app_lock_verify_os', { reason }),
     vaultGenerateRecoveryKey: () => invoke('vault_generate_recovery_key'),
     vaultExportBackupFile: (password) => invoke('vault_export_backup_file', { password }),
     vaultImportBackupFile: (password) => invoke('vault_import_backup_file', { password }),
@@ -1149,8 +1175,71 @@ function createWebTransport(): EasySshTransport {
     },
     async launchMstsc() {
       throw new Error(
-        'Remote Desktop is not supported in web browsers. Download the EasySSH app for Windows or Android to use Remote Desktop.',
+        'Remote Desktop is not supported in web browsers. Download the EasySSH app for Windows, Linux, or Android to use Remote Desktop.',
       );
+    },
+    async rdProbe() {
+      throw new Error('Remote Desktop is not supported in web browsers.');
+    },
+    async rdRunSetup() {
+      throw new Error('Remote Desktop is not supported in web browsers.');
+    },
+    async rdLaunchClient() {
+      throw new Error('Remote Desktop is not supported in web browsers.');
+    },
+    async vncStartBridge() {
+      throw new Error('Remote Desktop is not supported in web browsers.');
+    },
+    async vncStopBridge() {},
+    async stopTunnelsForSession() {},
+    async pickShareFolder() {
+      return null;
+    },
+    async addCustomEnvTag(name, color) {
+      const norm = name.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (!norm || norm.length > 24 || !/^[a-z0-9 _-]+$/.test(norm)) {
+        throw new Error('Custom tag name must be 1–24 chars (letters, numbers, spaces, _, -).');
+      }
+      if (['none', 'dev', 'staging', 'prod'].includes(norm)) {
+        throw new Error(`'${norm.toUpperCase()}' is a reserved built-in tag.`);
+      }
+      const list = [...(webState.prefs.customEnvTags ?? [])];
+      if (list.length >= 8) throw new Error('Maximum of 8 custom environment tags allowed.');
+      if (list.some((t) => t.name.toLowerCase() === norm)) throw new Error('Tag already exists.');
+      if (list.some((t) => t.color === color)) throw new Error('Swatch color is already used by another tag.');
+      list.push({ name: norm, color: color as any });
+      webState.prefs = { ...webState.prefs, customEnvTags: list };
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
+      return { ...webState.prefs };
+    },
+    async deleteCustomEnvTag(name) {
+      const norm = name.trim().toLowerCase();
+      const list = (webState.prefs.customEnvTags ?? []).filter((t) => t.name.toLowerCase() !== norm);
+      let moved = 0;
+      const now = new Date().toISOString();
+      for (const p of webState.profiles.values()) {
+        if (!p.purged && p.envTag.toLowerCase() === norm) {
+          p.envTag = 'none';
+          p.updatedAt = now;
+          moved++;
+        }
+      }
+      webState.prefs = { ...webState.prefs, customEnvTags: list };
+      touchWebLocalChange();
+      await flushWebSecureCache().catch(() => {});
+      return [{ ...webState.prefs }, moved];
+    },
+    async appLockCapabilities() {
+      return {
+        platform: 'web',
+        biometricsAvailable: false,
+        nativePasskeyAvailable: typeof PublicKeyCredential !== 'undefined',
+        label: 'WebAuthn Passkey / Account Password',
+      };
+    },
+    async appLockVerifyOs() {
+      throw new Error('Use WebAuthn Passkey or Account Password in web browsers.');
     },
     async vaultGenerateRecoveryKey() {
       return generateRecoveryKey();

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ClipboardList,
   Columns2,
   Download,
   PlugZap,
@@ -12,13 +13,14 @@ import {
 import { EnvBadge } from '../components/EnvBadge';
 import { TerminalPane, type TerminalPaneHandle } from '../components/TerminalPane';
 import { SftpView } from './SftpView';
-import type { ConnectionProfile, TerminalTabSession, ThemeMode } from '../platform/types';
+import type { ConnectionProfile, CustomEnvTag, TerminalTabSession, ThemeMode } from '../platform/types';
 import { getTransport } from '../platform/transport';
 
 interface TerminalViewProps {
   tabs: TerminalTabSession[];
   activeSessionId: string | null;
   profiles: ConnectionProfile[];
+  customTags?: CustomEnvTag[];
   themeMode: ThemeMode;
   scrollbackLines: number;
   sftpPollSecs: number;
@@ -27,6 +29,8 @@ interface TerminalViewProps {
   onReconnectTab: (tabId: string) => void;
   onCancelReconnect: (tabId: string) => void;
   onOpenProfile: (profile: ConnectionProfile) => void;
+  onOpenClipboardHistory?: () => void;
+  onUserActivity?: () => void;
   onRegisterWriter: (tabId: string, fn: ((data: string) => void) | null) => void;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
@@ -35,6 +39,7 @@ export function TerminalView({
   tabs,
   activeSessionId,
   profiles,
+  customTags,
   themeMode,
   scrollbackLines,
   sftpPollSecs,
@@ -43,6 +48,8 @@ export function TerminalView({
   onReconnectTab,
   onCancelReconnect,
   onOpenProfile,
+  onOpenClipboardHistory,
+  onUserActivity,
   onRegisterWriter,
   onToast,
 }: TerminalViewProps) {
@@ -126,7 +133,7 @@ export function TerminalView({
             >
               <span className={`status-dot ${tab.connected ? 'ok' : tab.reconnecting ? 'warn' : 'err'}`} />
               <span className="term-tab-title">{tab.profile.name}</span>
-              <EnvBadge tag={tab.profile.envTag} />
+              <EnvBadge tag={tab.profile.envTag} customTags={customTags} />
               {tab.connected && tab.rttMs != null && <span className="mono tab-rtt">{tab.rttMs}ms</span>}
               {!tab.connected && tab.reconnecting && (
                 <span className="tab-status-pill reconnecting">
@@ -172,6 +179,17 @@ export function TerminalView({
             <Columns2 size={13} />
             Split
           </button>
+          {onOpenClipboardHistory && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              title="Clipboard History (RAM only)"
+              aria-label="Clipboard History"
+              onClick={onOpenClipboardHistory}
+            >
+              <ClipboardList size={14} />
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-ghost btn-icon"
@@ -286,6 +304,7 @@ export function TerminalView({
                   scrollbackLines={scrollbackLines}
                   active={isActive}
                   onData={(data) => {
+                    onUserActivity?.();
                     if (broadcast) {
                       for (const t of tabs) {
                         if (t.connected) transport.terminalWrite(t.sessionId, data).catch(() => {});

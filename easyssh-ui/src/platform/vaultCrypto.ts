@@ -547,6 +547,34 @@ export async function computeCanonicalVaultHash(vaultInput: string | Record<stri
     w.writeOptStr(k.passphrase);
   }
 
+  // Append customEnvTags only when non-empty so v1.1.x vaults preserve identical hashes.
+  const prefsObj = root.preferences && typeof root.preferences === 'object'
+    ? (root.preferences as Record<string, unknown>)
+    : null;
+  const rawTags = prefsObj && Array.isArray(prefsObj.customEnvTags) ? prefsObj.customEnvTags : [];
+  const tagMap = new Map<string, string>();
+  for (const item of rawTags) {
+    if (!item || typeof item !== 'object') continue;
+    const t = item as Record<string, unknown>;
+    const name = typeof t.name === 'string'
+      ? t.name.trim().replace(/\s+/g, ' ').toLowerCase()
+      : '';
+    if (!name || tagMap.has(name)) continue;
+    const color = typeof t.color === 'string' && t.color.trim()
+      ? t.color.trim().toLowerCase()
+      : 'violet';
+    tagMap.set(name, color);
+  }
+  const sortedTags = [...tagMap.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  if (sortedTags.length > 0) {
+    w.writeRaw(enc.encode('EASYSSH-CUSTOM-TAGS-V1\0'));
+    w.writeU32(sortedTags.length);
+    for (const [name, color] of sortedTags) {
+      w.writeOptStr(name);
+      w.writeOptStr(color);
+    }
+  }
+
   const digest = await crypto.subtle.digest('SHA-256', toArrayBuffer(w.finish()));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }

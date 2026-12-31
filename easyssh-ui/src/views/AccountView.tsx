@@ -43,7 +43,29 @@ import {
   type SyncStateSnapshot,
 } from '../platform/syncEngine';
 import { getTransport } from '../platform/transport';
-import type { AppPreferences, RecoveryMode } from '../platform/types';
+import type { AppPreferences, RecoveryMode, RetentionRequest } from '../platform/types';
+
+function bytesToB64u(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64uToBytes(b64u: string): Uint8Array {
+  const padded = b64u.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64u.length + 3) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+interface PasskeyItem {
+  id: string;
+  deviceLabel: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+}
 
 interface AccountViewProps {
   prefs: AppPreferences;
@@ -116,6 +138,14 @@ export function AccountView({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteEmailConfirm, setDeleteEmailConfirm] = useState('');
 
+  // Retention & Passkey state (v2.0.0)
+  const [retentionRequests, setRetentionRequests] = useState<RetentionRequest[]>([]);
+  const [retentionRemaining, setRetentionRemaining] = useState<number>(5);
+  const [retentionNote, setRetentionNote] = useState('');
+  const [retentionTargetDays, setRetentionTargetDays] = useState<number>(365);
+  const [passkeys, setPasskeys] = useState<PasskeyItem[]>([]);
+  const [passkeyLabel, setPasskeyLabel] = useState(transport.isDesktop ? 'EasySSH Desktop' : 'Browser Passkey');
+
   useEffect(() => {
     const unsubAuth = subscribeAuth(setAuth);
     const unsubSync = subscribeSync(setSyncState);
@@ -127,6 +157,27 @@ export function AccountView({
       unsubSync();
     };
   }, [apiBase, authTab, fullScreenGate]);
+
+  const loadAccountMeta = React.useCallback(() => {
+    if (!auth.accessToken) return;
+    apiFetch(apiBase, '/v1/account/retention')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data) return;
+        if (data.user) updateAuthUser(data.user);
+        setRetentionRequests(Array.isArray(data.retentionRequests) ? data.retentionRequests : []);
+        if (typeof data.retentionRequestsRemaining === 'number') {
+          setRetentionRemaining(data.retentionRequestsRemaining);
+        }
+      })
+      .catch(() => {});
+    apiFetch(apiBase, '/v1/auth/passkey/list')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.passkeys)) setPasskeys(data.passkeys);
+      })
+      .catch(() => {});
+  }, [apiBase, auth.accessToken]);
 
   useEffect(() => {
     if (!auth.accessToken) return;
@@ -140,7 +191,8 @@ export function AccountView({
       })
       .catch(() => {})
       .finally(() => setVaultMetaLoading(false));
-  }, [apiBase, auth.accessToken]);
+    loadAccountMeta();
+  }, [apiBase, auth.accessToken, loadAccountMeta]);
 
   const copyWithAutoClear = async (text: string, label: string) => {
     await navigator.clipboard.writeText(text);
@@ -534,12 +586,118 @@ export function AccountView({
     await clearSyncOnSignOut();
     updateAuthUser({
       deletionRequestedAt: data.deletionRequestedAt ?? new Date().toISOString(),
-      deletionScheduledAt: data.deletionScheduledAt ?? new Date(Date.now() + 30 * 86400_000).toISOString(),
+      deletionScheduledAt: data.deletionScheduledAt ?? new Date(Date.now() + 180 * 86400_000).toISOString(),
+      selfCancelAllowed: true,
     });
     setVaultPass('');
     setDeleteOpen(false);
     setDeleteEmailConfirm('');
-    onToast('Account scheduled for deletion in 30 days.', 'info');
+    onToast('Account scheduled for deletion (Days 0–30 self-cancel, Days 31–180 archive, Day 181 wipe).', 'info');
+  };
+
+  const handleUpdateInactivityDays = async (days: number | null) => {
+    setBusy(true);
+    try {
+      const resp = await apiFetch(apiBase, '/v1/account/retention', {
+        method: 'PUT',
+        body: JSON.stringify({ inactivityDeleteDays: days }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || 'Could not update retention policy.');
+      if (data.user) updateAuthUser(data.user);
+      onToast(days == null ? 'Set to Never delete.' : `Inactivity auto-delete set to ${days} days.`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRetentionRequest = async (
+    kind: 'never_delete' | 'enable_auto_delete',
+    targetDays?: number,
+  ) => {
+    setBusy(true);
+    try {
+      const resp = await apiFetch(apiBase, '/v1/account/retention/request', {
+        method: 'POST',
+        body: JSON.stringify({ kind, targetDays, note: retentionNote }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || 'Request failed.');
+      setRetentionNote('');
+      loadAccountMeta();
+      onToast(
+        data.autoApprovedOwner
+          ? 'Updated immediately for owner account.'
+          : 'Retention change request sent for approval.',
+        'success',
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEnrollPasskey = async () => {
+    if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials?.create) {
+      onToast('WebAuthn passkeys are not supported in this runtime.', 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      const optResp = await apiFetch(apiBase, '/v1/auth/passkey/register/options', { method: 'POST' });
+      const optData = await optResp.json();
+      if (!optResp.ok) throw new Error(optData.error || 'Could not start passkey enrollment.');
+      const pk = optData.publicKey;
+      const options: PublicKeyCredentialCreationOptions =
+        typeof (PublicKeyCredential as unknown as { parseCreationOptionsFromJSON?: (j: unknown) => PublicKeyCredentialCreationOptions })
+          .parseCreationOptionsFromJSON === 'function'
+          ? (PublicKeyCredential as unknown as { parseCreationOptionsFromJSON: (j: unknown) => PublicKeyCredentialCreationOptions })
+              .parseCreationOptionsFromJSON(pk)
+          : {
+              rp: pk.rp,
+              user: {
+                ...pk.user,
+                id: b64uToBytes(pk.user.id) as unknown as BufferSource,
+              },
+              challenge: b64uToBytes(pk.challenge) as unknown as BufferSource,
+              pubKeyCredParams: pk.pubKeyCredParams,
+              timeout: pk.timeout ?? 60000,
+              attestation: pk.attestation ?? 'none',
+              authenticatorSelection: pk.authenticatorSelection,
+              excludeCredentials: Array.isArray(pk.excludeCredentials)
+                ? pk.excludeCredentials.map((c: { type: 'public-key'; id: string }) => ({
+                    type: c.type,
+                    id: b64uToBytes(c.id) as unknown as BufferSource,
+                  }))
+                : undefined,
+            };
+      const cred = (await navigator.credentials.create({ publicKey: options })) as PublicKeyCredential | null;
+      if (!cred) throw new Error('Enrollment cancelled.');
+      const att = cred.response as AuthenticatorAttestationResponse;
+      const transports = typeof att.getTransports === 'function' ? att.getTransports().join(',') : '';
+      const verResp = await apiFetch(apiBase, '/v1/auth/passkey/register/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          challengeId: optData.challengeId,
+          clientDataJson: bytesToB64u(att.clientDataJSON),
+          attestationObject: bytesToB64u(att.attestationObject),
+          transports,
+          deviceLabel: passkeyLabel.trim() || 'EasySSH Passkey',
+        }),
+      });
+      const verData = await verResp.json();
+      if (!verResp.ok) throw new Error(verData.error || 'Passkey verification failed.');
+      onToast('Passkey enrolled for App Lock!', 'success');
+      loadAccountMeta();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes('NotAllowedError')) onToast(msg, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const offlineBackupCard = (
@@ -764,8 +922,180 @@ export function AccountView({
           </section>
 
           <section className="settings-section">
-            <h2>Privacy, Export &amp; Hard Delete</h2>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <h2><KeyRound size={15} style={{ verticalAlign: -2, marginRight: 6 }} />Passkeys (Optional App Lock)</h2>
+            <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              Enroll a hardware or platform passkey (public key only — zero private key material leaves your device). Used when App Lock is enabled under Settings.
+            </p>
+            <div className="input-with-btn" style={{ maxWidth: 420 }}>
+              <input
+                className="input"
+                value={passkeyLabel}
+                onChange={(e) => setPasskeyLabel(e.target.value)}
+                placeholder="Passkey label (e.g. Work Laptop)"
+              />
+              <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleEnrollPasskey()}>
+                Enroll Passkey
+              </button>
+            </div>
+            {passkeys.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {passkeys.map((pk) => (
+                  <div key={pk.id} className="settings-row">
+                    <div>
+                      <strong>{pk.deviceLabel}</strong>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                        Added {new Date(pk.createdAt).toLocaleDateString()}
+                        {pk.lastUsedAt ? ` · Last used ${new Date(pk.lastUsedAt).toLocaleDateString()}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={async () => {
+                        const r = await apiFetch(apiBase, `/v1/auth/passkey/${pk.id}`, { method: 'DELETE' });
+                        if (r.ok) {
+                          onToast('Removed passkey.', 'info');
+                          loadAccountMeta();
+                        }
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="settings-section">
+            <h2>Privacy &amp; Retention Lifecycle</h2>
+            <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              Deleted items stay in the <strong>Recycle Bin (Days 0–30)</strong>, then the{' '}
+              <strong>Extended Archive (Days 31–180)</strong>, and are wiped permanently on <strong>Day 181</strong>.
+              Inactive accounts auto-delete after your chosen interval (default 365 days).
+            </p>
+            <div className="settings-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <div>
+                <strong>
+                  Inactivity Auto-Delete:{' '}
+                  <span className={`badge ${user.neverDeleteApproved ? 'badge-dev' : 'badge-neutral'}`}>
+                    {user.neverDeleteApproved ? 'Never (Approved)' : `${user.inactivityDeleteDays ?? 365} days`}
+                  </span>
+                  {user.isOwner && (
+                    <span className="badge badge-accent" style={{ marginLeft: 6 }}>Owner — Unrestricted</span>
+                  )}
+                </strong>
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 3 }}>
+                  Last active: {user.lastActivityAt ? new Date(user.lastActivityAt).toLocaleString() : 'Today'}
+                </div>
+              </div>
+              {user.isOwner ? (
+                <select
+                  className="select"
+                  style={{ width: 200 }}
+                  value={user.neverDeleteApproved ? 'never' : String(user.inactivityDeleteDays ?? 365)}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    void handleUpdateInactivityDays(v === 'never' ? null : Number(v));
+                  }}
+                >
+                  <option value="never">Never delete</option>
+                  <option value="30">30 days</option>
+                  <option value="60">60 days</option>
+                  <option value="90">90 days</option>
+                  <option value="180">180 days</option>
+                  <option value="365">365 days (max)</option>
+                </select>
+              ) : !user.neverDeleteApproved ? (
+                <select
+                  className="select"
+                  style={{ width: 200 }}
+                  value={String(user.inactivityDeleteDays ?? 365)}
+                  disabled={busy}
+                  onChange={(e) => void handleUpdateInactivityDays(Number(e.target.value))}
+                >
+                  <option value="30">30 days</option>
+                  <option value="60">60 days</option>
+                  <option value="90">90 days</option>
+                  <option value="180">180 days</option>
+                  <option value="365">365 days (max default)</option>
+                </select>
+              ) : null}
+            </div>
+
+            {!user.isOwner && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6, borderTop: '1px solid var(--border-muted)' }}>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                  {user.neverDeleteApproved
+                    ? 'Switching back from Never delete to an auto-delete interval requires approval.'
+                    : 'Never delete is approval-only. Submit a request below if you need an exemption.'}{' '}
+                  <strong>Quota: {retentionRemaining} / 5 requests remaining (rolling 30 min).</strong>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1, minWidth: 200 }}
+                    value={retentionNote}
+                    onChange={(e) => setRetentionNote(e.target.value)}
+                    placeholder="Optional note for your request..."
+                    maxLength={400}
+                  />
+                  {user.neverDeleteApproved ? (
+                    <>
+                      <select
+                        className="select"
+                        style={{ width: 130 }}
+                        value={retentionTargetDays}
+                        onChange={(e) => setRetentionTargetDays(Number(e.target.value))}
+                      >
+                        <option value={30}>30 days</option>
+                        <option value={60}>60 days</option>
+                        <option value={90}>90 days</option>
+                        <option value={180}>180 days</option>
+                        <option value={365}>365 days</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy || retentionRemaining <= 0}
+                        onClick={() => void handleRetentionRequest('enable_auto_delete', retentionTargetDays)}
+                      >
+                        Request Switch Back to Auto-Delete
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy || retentionRemaining <= 0}
+                      onClick={() => void handleRetentionRequest('never_delete')}
+                    >
+                      Request Never-Delete Exemption
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {retentionRequests.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-muted)' }}>RECENT REQUESTS</div>
+                {retentionRequests.slice(0, 5).map((req) => (
+                  <div key={req.id} className="settings-row" style={{ fontSize: 12 }}>
+                    <span>
+                      <strong>{req.kind}</strong>
+                      {req.targetDays ? ` (${req.targetDays}d)` : ''} · {new Date(req.createdAt).toLocaleString()}
+                    </span>
+                    <span className={`badge ${req.status === 'approved' || req.status === 'completed' ? 'badge-dev' : req.status === 'rejected' ? 'badge-prod' : 'badge-staging'}`}>
+                      {req.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', paddingTop: 6, borderTop: '1px solid var(--border-muted)' }}>
               <button type="button" className="btn" onClick={handleExport}>
                 <Download size={14} /> Export Account Data (JSON)
               </button>
@@ -927,7 +1257,7 @@ export function AccountView({
           }
         >
           <div className="alert alert-danger">
-            <ShieldAlert size={16} /> Schedules permanent deletion in <strong>30 days</strong> and pauses all sync/relay sessions. Sign back in within 30 days to cancel; after 30 days, your account, vault, snapshots, devices, and 2FA codes are permanently erased.
+            <ShieldAlert size={16} /> Schedules account deletion: <strong>Days 0–30</strong> self-service restore; <strong>Days 31–180</strong> request restoration or immediate wipe; <strong>Day 181</strong> permanent erasure.
           </div>
           <div className="field">
             <label htmlFor="del-email">Type <code>{user.email}</code> to confirm</label>

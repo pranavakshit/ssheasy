@@ -7,6 +7,12 @@ export interface AccountUser {
   totpEnabled: boolean;
   deletionRequestedAt?: string | null;
   deletionScheduledAt?: string | null;
+  selfCancelAllowed?: boolean;
+  lastActivityAt?: string | null;
+  inactivityDeleteDays?: number | null;
+  neverDeleteApproved?: boolean;
+  isOwner?: boolean;
+  acceptedLegalVersion?: string | null;
 }
 
 export interface AuthState {
@@ -34,7 +40,7 @@ function isDesktopTauri(): boolean {
 }
 
 export function clientHeaderValue(): string {
-  const version = typeof __EASYSSH_VERSION__ === 'string' ? __EASYSSH_VERSION__ : '1.1.1';
+  const version = typeof __EASYSSH_VERSION__ === 'string' ? __EASYSSH_VERSION__ : '2.0.0';
   return isDesktopTauri() ? `easyssh-desktop/${version}` : `easyssh-ui/${version}`;
 }
 
@@ -149,7 +155,7 @@ export function buildApiBase(syncServerUrl: string): string {
   ) {
     return window.location.origin;
   }
-  return 'https://easyssh.pranavakshit.in';
+  return 'https://api.pranavakshit.in/easyssh';
 }
 
 export function buildWsRelayUrl(syncServerUrl: string): string {

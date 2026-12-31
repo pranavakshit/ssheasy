@@ -79,6 +79,21 @@ async function canonicalHash(root) {
     str(k.id); bool(Boolean(k.deleted || k.purged)); bool(Boolean(k.purged));
     str(k.name || ''); str(k.keyType || ''); str(k.privatePem || ''); str(k.publicKey || ''); str(opt(k.passphrase));
   }
+  const rawTags = root.preferences && Array.isArray(root.preferences.customEnvTags) ? root.preferences.customEnvTags : [];
+  const tagMap = new Map();
+  for (const t of rawTags) {
+    if (!t || typeof t !== 'object') continue;
+    const name = typeof t.name === 'string' ? t.name.trim().replace(/\s+/g, ' ').toLowerCase() : '';
+    if (!name || tagMap.has(name)) continue;
+    const color = typeof t.color === 'string' && t.color.trim() ? t.color.trim().toLowerCase() : 'violet';
+    tagMap.set(name, color);
+  }
+  const sortedTags = [...tagMap.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  if (sortedTags.length > 0) {
+    push(enc.encode('EASYSSH-CUSTOM-TAGS-V1\0'));
+    u32(sortedTags.length);
+    for (const [name, color] of sortedTags) { str(name); str(color); }
+  }
   const buf = new Uint8Array(total); let off = 0; for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
   const dig = await crypto.subtle.digest('SHA-256', buf);
   return [...new Uint8Array(dig)].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -105,5 +120,11 @@ const sampleB = {
 const hashA = await canonicalHash(sampleA);
 assert.equal(hashA, await canonicalHash(sampleB), 'canonical hash must ignore timestamps');
 assert.equal(hashA, 'f5ded4539592b505d0188f8f5dd55415cdf01564fb305231e6d317a75ed53b32', 'canonical hash must match Rust/Kotlin');
+
+const sampleWithTags = { ...sampleA, preferences: { customEnvTags: [{ name: ' Lab ', color: 'AQUA' }, { name: 'edge', color: 'violet' }] } };
+const sampleWithTagsReordered = { ...sampleB, preferences: { customEnvTags: [{ name: 'EDGE', color: 'violet' }, { name: 'lab', color: 'aqua' }] } };
+const hashTags = await canonicalHash(sampleWithTags);
+assert.notEqual(hashTags, hashA, 'customEnvTags must affect canonical hash when non-empty');
+assert.equal(hashTags, await canonicalHash(sampleWithTagsReordered), 'customEnvTags hash must be order/case-insensitive');
 
 console.log('PASS: TypeScript/WebCrypto vault vectors match Rust byte-for-byte.');

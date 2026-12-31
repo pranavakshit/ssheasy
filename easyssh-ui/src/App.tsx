@@ -6,9 +6,11 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  MonitorUp,
   Network,
   Power,
   RefreshCw,
+  Search,
   Server,
   Settings,
   Terminal,
@@ -19,14 +21,20 @@ import {
 } from 'lucide-react';
 import { applyTheme, getStoredTheme, subscribeThemeChanges } from './platform/theme';
 import {
+  apiFetch,
   buildApiBase,
+  clearAuthState,
+  clearNativeAuthTokens,
   getAuthState,
+  getDesktopRefreshToken,
   subscribeAuth,
   tryRefreshSession,
+  updateAuthUser,
   type AuthState,
 } from './platform/authStore';
 import {
   buildBestEffortKeepaliveSync,
+  clearSyncOnSignOut,
   formatConflictTimestampLines,
   getSyncState,
   resolveSyncConflict,
@@ -39,8 +47,10 @@ import { getTransport } from './platform/transport';
 import type {
   AppPreferences,
   ConnectionProfile,
+  CustomTagColor,
   DataDirStatus,
   KnownHostEntry,
+  LegalMeta,
   NavSection,
   OpenSessionResult,
   RecycleBinItem,
@@ -49,7 +59,11 @@ import type {
   ThemeMode,
 } from './platform/types';
 import { AccountDeletionScreen } from './components/AccountDeletionScreen';
+import { AppLockScreen } from './components/AppLockScreen';
+import { ClipboardHistoryDrawer, type ClipboardHistoryEntry } from './components/ClipboardHistoryDrawer';
+import { LegalUpdateModal } from './components/LegalUpdateModal';
 import { Modal } from './components/Modal';
+import { QuickSwitcherModal } from './components/QuickSwitcherModal';
 import { RecycleBinModal } from './components/RecycleBinModal';
 import { SkeletonBox, SkeletonCard, SkeletonRegion } from './components/Skeleton';
 import { HostsView } from './views/HostsView';
@@ -62,6 +76,7 @@ import { SftpView } from './views/SftpView';
 import { SnippetsView } from './views/SnippetsView';
 import { TerminalView } from './views/TerminalView';
 import { TunnelsView } from './views/TunnelsView';
+import { VncViewerView, type VncTabSession } from './views/VncViewerView';
 
 const DEFAULT_PREFS: AppPreferences = {
   themeMode: getStoredTheme(),
@@ -69,10 +84,16 @@ const DEFAULT_PREFS: AppPreferences = {
   monitorIntervalSecs: 2,
   sftpPollSecs: 3,
   clipboardClearSecs: 30,
-  syncServerUrl: 'https://easyssh.pranavakshit.in',
+  syncServerUrl: 'https://api.pranavakshit.in/easyssh',
   biometricLockEnabled: false,
+  appLockTimeoutSecs: 0,
+  autoDisconnectMins: 0,
   flagSecureEnabled: true,
+  customEnvTags: [],
 };
+
+const WEB_LOGOUT_IDLE_MS = 5 * 60 * 1000;
+const IDLE_WARNING_MS = 60 * 1000;
 
 interface Toast {
   id: number;
@@ -135,16 +156,38 @@ export function App() {
 
   const [tabs, setTabs] = useState<TerminalTabSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [vncTabs, setVncTabs] = useState<VncTabSession[]>([]);
+  const [activeVncTabId, setActiveVncTabId] = useState<string | null>(null);
   const tabsRef = useRef<TerminalTabSession[]>([]);
+  const vncTabsRef = useRef<VncTabSession[]>([]);
   const activeSessionIdRef = useRef<string | null>(null);
   const writersRef = useRef<Map<string, (data: string) => void>>(new Map());
   const pendingBufRef = useRef<Map<string, string[]>>(new Map());
   const sessionToTabRef = useRef<Map<string, string>>(new Map());
   const reconnectTimersRef = useRef<Map<string, { timeout: number; tick: number }>>(new Map());
 
+  // v2.0.0 overlays & inactivity timers
+  const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+  const [clipHistoryOpen, setClipHistoryOpen] = useState(false);
+  const [clipDisabled, setClipDisabled] = useState(false);
+  const [clipEntries, setClipEntries] = useState<ClipboardHistoryEntry[]>([]);
+  const [appLocked, setAppLocked] = useState(false);
+  const appLockInitRef = useRef(false);
+  const hiddenAtRef = useRef<number | null>(null);
+  const [legalMeta, setLegalMeta] = useState<LegalMeta | null>(null);
+  const [legalBusy, setLegalBusy] = useState(false);
+  const lastUserActivityRef = useRef<number>(Date.now());
+  const lastRemoteActivityRef = useRef<number>(Date.now());
+  const [webIdleWarnSecs, setWebIdleWarnSecs] = useState<number | null>(null);
+  const [remoteIdleWarnSecs, setRemoteIdleWarnSecs] = useState<number | null>(null);
+
   useEffect(() => {
     tabsRef.current = tabs;
   }, [tabs]);
+
+  useEffect(() => {
+    vncTabsRef.current = vncTabs;
+  }, [vncTabs]);
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
@@ -203,6 +246,12 @@ export function App() {
     const mergedPrefs = { ...pr, themeMode: pr.themeMode || getStoredTheme() };
     setPrefs(mergedPrefs);
     prefsRef.current = mergedPrefs;
+    if (!appLockInitRef.current) {
+      appLockInitRef.current = true;
+      if (mergedPrefs.biometricLockEnabled) {
+        setAppLocked(true);
+      }
+    }
     setDataLoading(false);
     if (!authInitDoneRef.current) {
       authInitDoneRef.current = true;
@@ -484,8 +533,32 @@ export function App() {
     const onVisChange = () => {
       if (document.visibilityState === 'hidden') {
         transport.syncFlushLocal().catch(() => {});
+        hiddenAtRef.current = Date.now();
+      } else if (document.visibilityState === 'visible') {
+        if (prefsRef.current.biometricLockEnabled && hiddenAtRef.current != null) {
+          const timeoutMs = (prefsRef.current.appLockTimeoutSecs ?? 0) * 1000;
+          if (Date.now() - hiddenAtRef.current >= timeoutMs) {
+            setAppLocked(true);
+          }
+        }
+        hiddenAtRef.current = null;
       }
     };
+    const onGlobalKey = (ev: KeyboardEvent) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+        ev.preventDefault();
+        setQuickSwitcherOpen((v) => !v);
+      }
+    };
+    const bumpActivity = () => {
+      lastUserActivityRef.current = Date.now();
+      setWebIdleWarnSecs(null);
+    };
+    window.addEventListener('pointerdown', bumpActivity, { passive: true });
+    window.addEventListener('keydown', bumpActivity, { passive: true });
+    window.addEventListener('wheel', bumpActivity, { passive: true });
+    window.addEventListener('touchstart', bumpActivity, { passive: true });
+    window.addEventListener('keydown', onGlobalKey);
     window.addEventListener('pagehide', onPageHide);
     document.addEventListener('visibilitychange', onVisChange);
 
@@ -498,11 +571,170 @@ export function App() {
       unExit?.();
       unCloseReq?.();
       window.clearInterval(interval30m);
+      window.removeEventListener('pointerdown', bumpActivity);
+      window.removeEventListener('keydown', bumpActivity);
+      window.removeEventListener('wheel', bumpActivity);
+      window.removeEventListener('touchstart', bumpActivity);
+      window.removeEventListener('keydown', onGlobalKey);
       window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('visibilitychange', onVisChange);
       for (const id of reconnectTimersRef.current.keys()) clearReconnectTimer(id);
     };
   }, [refresh, pushToast, transport, clearReconnectTimer, writeSystemLine, runGracefulExit]);
+
+  // Fetch legal metadata for in-app update popup
+  useEffect(() => {
+    if (!authState.accessToken || authChecking) return;
+    const apiBase = buildApiBase(prefs.syncServerUrl);
+    fetch(`${apiBase}/v1/legal/meta`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: LegalMeta | null) => {
+        if (!data?.legalVersion) return;
+        const accepted = authState.user?.acceptedLegalVersion ?? prefsRef.current.acceptedLegalVersion ?? null;
+        if (accepted !== data.legalVersion) {
+          setLegalMeta(data);
+        }
+      })
+      .catch(() => {});
+  }, [authState.accessToken, authState.user?.acceptedLegalVersion, authChecking, prefs.syncServerUrl]);
+
+  const handleForceSignOut = useCallback(async () => {
+    const apiBase = buildApiBase(prefsRef.current.syncServerUrl);
+    const rt = transport.isDesktop ? await getDesktopRefreshToken() : null;
+    await apiFetch(
+      apiBase,
+      '/v1/auth/logout',
+      { method: 'POST', ...(rt ? { body: JSON.stringify({ refreshToken: rt }) } : {}) },
+      false,
+    ).catch(() => {});
+    for (const t of tabsRef.current) {
+      manualClosedSessionsRef.current.add(t.sessionId);
+      clearReconnectTimer(t.tabId);
+      await transport.closeSession(t.sessionId).catch(() => {});
+    }
+    for (const v of vncTabsRef.current) {
+      await transport.vncStopBridge(v.bridge.bridgeId).catch(() => {});
+      await transport.stopLocalTunnel(v.tunnelId).catch(() => {});
+    }
+    setTabs([]);
+    setVncTabs([]);
+    setActiveVncTabId(null);
+    setClipEntries([]);
+    setAppLocked(false);
+    setLegalMeta(null);
+    await clearNativeAuthTokens(false);
+    await clearSyncOnSignOut();
+    clearAuthState(true);
+  }, [transport, clearReconnectTimer]);
+
+  // Mandatory 5-minute Web browser session inactivity auto-logout (background polls do NOT reset timer!)
+  useEffect(() => {
+    if (transport.isDesktop || !authState.accessToken) {
+      setWebIdleWarnSecs(null);
+      return;
+    }
+    lastUserActivityRef.current = Date.now();
+    const timer = window.setInterval(() => {
+      const elapsed = Date.now() - lastUserActivityRef.current;
+      const remaining = WEB_LOGOUT_IDLE_MS - elapsed;
+      if (remaining <= 0) {
+        setWebIdleWarnSecs(null);
+        pushToast('Signed out after 5 minutes of browser inactivity.', 'info');
+        void handleForceSignOut();
+      } else if (remaining <= IDLE_WARNING_MS) {
+        setWebIdleWarnSecs(Math.ceil(remaining / 1000));
+      } else {
+        setWebIdleWarnSecs(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [transport.isDesktop, authState.accessToken, handleForceSignOut, pushToast]);
+
+  // Configurable idle auto-disconnect for remote SSH/VNC sessions (input-only reset, skips auto-reconnect)
+  useEffect(() => {
+    const mins = prefs.autoDisconnectMins ?? 0;
+    const hasLive = tabs.some((t) => t.connected) || vncTabs.some((v) => v.connected);
+    if (mins <= 0 || !hasLive) {
+      setRemoteIdleWarnSecs(null);
+      return;
+    }
+    const limitMs = mins * 60 * 1000;
+    const timer = window.setInterval(() => {
+      const elapsed = Date.now() - lastRemoteActivityRef.current;
+      const remaining = limitMs - elapsed;
+      if (remaining <= 0) {
+        setRemoteIdleWarnSecs(null);
+        const liveSsh = tabsRef.current.filter((t) => t.connected);
+        for (const t of liveSsh) {
+          manualClosedSessionsRef.current.add(t.sessionId);
+          clearReconnectTimer(t.tabId);
+          void transport.closeSession(t.sessionId).catch(() => {});
+        }
+        for (const v of vncTabsRef.current) {
+          void transport.vncStopBridge(v.bridge.bridgeId).catch(() => {});
+          void transport.stopLocalTunnel(v.tunnelId).catch(() => {});
+        }
+        setTabs((prev) =>
+          prev.map((t) => (t.connected ? { ...t, connected: false, exitReason: `Auto-disconnected after ${mins} min idle`, reconnectCancelled: true } : t)),
+        );
+        setVncTabs([]);
+        setActiveVncTabId(null);
+        syncNow(buildApiBase(prefsRef.current.syncServerUrl), 'disconnect').catch(() => {});
+        pushToast(`Remote sessions auto-disconnected after ${mins} min idle.`, 'info');
+      } else if (remaining <= IDLE_WARNING_MS) {
+        setRemoteIdleWarnSecs(Math.ceil(remaining / 1000));
+      } else {
+        setRemoteIdleWarnSecs(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [prefs.autoDisconnectMins, tabs, vncTabs, transport, clearReconnectTimer, pushToast]);
+
+  const bumpRemoteActivity = useCallback(() => {
+    lastRemoteActivityRef.current = Date.now();
+    setRemoteIdleWarnSecs(null);
+  }, []);
+
+  const captureClipboard = useCallback((text: string, source: string) => {
+    if (!text) return;
+    setClipEntries((prev) => [
+      { id: Date.now() + Math.random(), text, source, createdAt: Date.now() },
+      ...prev.slice(0, 9),
+    ]);
+  }, []);
+
+  const handleCloseVncTab = useCallback(
+    async (tab: VncTabSession) => {
+      await transport.vncStopBridge(tab.bridge.bridgeId).catch(() => {});
+      await transport.stopLocalTunnel(tab.tunnelId).catch(() => {});
+      setVncTabs((prev) => prev.filter((v) => v.tabId !== tab.tabId));
+      setActiveVncTabId((cur) => (cur === tab.tabId ? null : cur));
+      syncNow(buildApiBase(prefsRef.current.syncServerUrl), 'disconnect').catch(() => {});
+    },
+    [transport],
+  );
+
+  const handleAddCustomTag = useCallback(
+    async (name: string, color: CustomTagColor) => {
+      const updated = await transport.addCustomEnvTag(name, color);
+      setPrefs(updated);
+      prefsRef.current = updated;
+      await refresh();
+      pushToast(`Created custom tag "${name.toUpperCase()}".`, 'success');
+    },
+    [transport, refresh, pushToast],
+  );
+
+  const handleDeleteCustomTag = useCallback(
+    async (name: string) => {
+      const [updated, moved] = await transport.deleteCustomEnvTag(name);
+      setPrefs(updated);
+      prefsRef.current = updated;
+      await refresh();
+      pushToast(`Deleted "${name.toUpperCase()}". ${moved} host(s) moved to NONE.`, 'info');
+    },
+    [transport, refresh, pushToast],
+  );
 
   const registerWriter = useCallback((tabId: string, fn: ((data: string) => void) | null) => {
     if (fn) {
@@ -687,6 +919,92 @@ export function App() {
           pushToast(`Permanently deleted "${item.name}".`, 'info');
         }}
       />
+
+      <QuickSwitcherModal
+        open={quickSwitcherOpen}
+        profiles={profiles}
+        tabs={tabs}
+        vncTabs={vncTabs.map((v) => ({
+          tabId: v.tabId,
+          title: v.profile.name,
+          host: v.profile.host,
+          port: v.remotePort,
+          connected: v.connected,
+        }))}
+        customTags={prefs.customEnvTags}
+        onClose={() => setQuickSwitcherOpen(false)}
+        onSelectProfile={(p) => {
+          void handleOpenTerminal(p, false).then((res) => {
+            if (!res.success) pushToast(res.error || 'Connection failed', 'error');
+          });
+        }}
+        onSelectTab={(sid) => {
+          setActiveVncTabId(null);
+          setActiveSessionId(sid);
+          setSection('terminal');
+        }}
+        onSelectVncTab={(tid) => {
+          setActiveVncTabId(tid);
+          setSection('terminal');
+        }}
+      />
+
+      <ClipboardHistoryDrawer
+        open={clipHistoryOpen}
+        entries={clipEntries}
+        disabled={clipDisabled}
+        clearSecs={prefs.clipboardClearSecs}
+        onToggleDisabled={setClipDisabled}
+        onCopy={(entry) => {
+          navigator.clipboard?.writeText(entry.text).catch(() => {});
+          pushToast('Copied item to clipboard.', 'success');
+          if (prefs.clipboardClearSecs > 0) {
+            window.setTimeout(() => navigator.clipboard?.writeText('').catch(() => {}), prefs.clipboardClearSecs * 1000);
+          }
+        }}
+        onRemove={(id) => setClipEntries((prev) => prev.filter((e) => e.id !== id))}
+        onClearAll={() => setClipEntries([])}
+        onClose={() => setClipHistoryOpen(false)}
+      />
+
+      <LegalUpdateModal
+        open={Boolean(legalMeta)}
+        meta={legalMeta}
+        busy={legalBusy}
+        onAcknowledge={async () => {
+          if (!legalMeta) return;
+          setLegalBusy(true);
+          try {
+            const apiBase = buildApiBase(prefsRef.current.syncServerUrl);
+            if (authState.accessToken) {
+              await apiFetch(apiBase, '/v1/legal/acknowledge', {
+                method: 'POST',
+                body: JSON.stringify({ version: legalMeta.legalVersion }),
+              });
+              updateAuthUser({ acceptedLegalVersion: legalMeta.legalVersion });
+            }
+            const nextPrefs = { ...prefsRef.current, acceptedLegalVersion: legalMeta.legalVersion };
+            await handleSavePrefs(nextPrefs);
+            setLegalMeta(null);
+            pushToast('Thank you for reviewing the updated policies.', 'success');
+          } catch (err) {
+            pushToast(String(err), 'error');
+          } finally {
+            setLegalBusy(false);
+          }
+        }}
+        onSignOut={() => void handleForceSignOut()}
+      />
+
+      {appLocked && (
+        <AppLockScreen
+          apiBase={buildApiBase(prefs.syncServerUrl)}
+          email={authState.user?.email ?? ''}
+          onUnlock={() => setAppLocked(false)}
+          onSignOut={() => void handleForceSignOut()}
+          onToast={pushToast}
+        />
+      )}
 
       {syncState.conflict && (() => {
         const c = syncState.conflict!;
@@ -993,6 +1311,28 @@ export function App() {
           </span>
         </div>
         <div className="topbar-right">
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            title="Quick Switcher (Ctrl+K)"
+            onClick={() => setQuickSwitcherOpen(true)}
+          >
+            <Search size={12} />
+            <span>Ctrl+K</span>
+          </button>
+          {vncTabs.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setActiveVncTabId(vncTabs[0].tabId);
+                setSection('terminal');
+              }}
+            >
+              <MonitorUp size={12} />
+              <span>VNC ({vncTabs.length})</span>
+            </button>
+          )}
           {authState.accessToken && (
             <button
               type="button"
@@ -1054,32 +1394,101 @@ export function App() {
       </nav>
 
       <main className="main-content">
+        {webIdleWarnSecs != null && (
+          <div className="broadcast-banner" role="alert">
+            <span>
+              <strong>Web Inactivity Timeout:</strong> Signing out in <strong>{webIdleWarnSecs}s</strong> due to browser inactivity.
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => {
+                lastUserActivityRef.current = Date.now();
+                setWebIdleWarnSecs(null);
+              }}
+            >
+              Stay Signed In
+            </button>
+          </div>
+        )}
+        {remoteIdleWarnSecs != null && (
+          <div className="broadcast-banner" role="alert">
+            <span>
+              <strong>Idle Remote Session:</strong> Disconnecting SSH/VNC in <strong>{remoteIdleWarnSecs}s</strong>.
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => bumpRemoteActivity()}
+            >
+              Stay Connected
+            </button>
+          </div>
+        )}
         {section === 'hosts' && (
           <HostsView
             profiles={profiles}
             keys={keys}
             tabs={tabs}
+            customTags={prefs.customEnvTags ?? []}
             loading={dataLoading}
             recycleCount={recycleItems.length}
             onRefresh={refresh}
+            onAddCustomTag={handleAddCustomTag}
+            onDeleteCustomTag={handleDeleteCustomTag}
             onOpenTerminal={handleOpenTerminal}
             onDisconnectProfile={handleDisconnectProfile}
             onOpenRecycleBin={() => setRecycleOpen(true)}
             onToast={pushToast}
           />
         )}
-        <div style={{ display: section === 'terminal' ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+        {vncTabs.map((vtab) => {
+          const isShown = section === 'terminal' && activeVncTabId === vtab.tabId;
+          return (
+            <div key={vtab.tabId} style={{ display: isShown ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+              <VncViewerView
+                tab={vtab}
+                customTags={prefs.customEnvTags}
+                clipboardDisabled={clipDisabled}
+                onCaptureClipboard={captureClipboard}
+                onOpenClipboardHistory={() => setClipHistoryOpen(true)}
+                onToggleClipboardDisabled={setClipDisabled}
+                onUserActivity={bumpRemoteActivity}
+                onStatusChange={(tid, ok) => {
+                  setVncTabs((prev) => prev.map((x) => (x.tabId === tid ? { ...x, connected: ok } : x)));
+                }}
+                onRerunSetup={async (vt) => {
+                  try {
+                    await transport.rdRunSetup(vt.sshSessionId, 'auto');
+                    pushToast('Re-ran Remote Desktop setup on target host.', 'success');
+                  } catch (err) {
+                    pushToast(String(err), 'error');
+                  }
+                }}
+                onDisconnect={(vt) => void handleCloseVncTab(vt)}
+                onToast={pushToast}
+              />
+            </div>
+          );
+        })}
+        <div style={{ display: section === 'terminal' && !activeVncTabId ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0 }}>
           <TerminalView
             tabs={tabs}
             activeSessionId={activeSessionId}
             profiles={profiles}
+            customTags={prefs.customEnvTags}
             themeMode={prefs.themeMode}
             scrollbackLines={prefs.scrollbackLines}
             sftpPollSecs={prefs.sftpPollSecs}
-            onSelectTab={setActiveSessionId}
+            onSelectTab={(sid) => {
+              setActiveVncTabId(null);
+              setActiveSessionId(sid);
+            }}
             onCloseTab={handleCloseTab}
             onReconnectTab={handleReconnectTab}
             onCancelReconnect={handleCancelReconnect}
+            onOpenClipboardHistory={() => setClipHistoryOpen(true)}
+            onUserActivity={bumpRemoteActivity}
             onOpenProfile={(p) => {
               handleOpenTerminal(p, false).then((res) => {
                 if (!res.success) {
@@ -1122,12 +1531,21 @@ export function App() {
         {section === 'tunnels' && (
           <TunnelsView
             session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            customTags={prefs.customEnvTags}
             onExecInTerminal={(cmd) => {
               const cur = tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0];
               if (cur?.connected) {
                 transport.terminalWrite(cur.sessionId, cmd).catch(() => {});
+                setActiveVncTabId(null);
                 setSection('terminal');
               }
+            }}
+            onOpenVncTab={(info) => {
+              const tabId = crypto.randomUUID();
+              const vt: VncTabSession = { tabId, ...info, connected: false };
+              setVncTabs((prev) => [...prev, vt]);
+              setActiveVncTabId(tabId);
+              setSection('terminal');
             }}
             onToast={pushToast}
           />

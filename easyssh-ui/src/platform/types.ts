@@ -1,5 +1,97 @@
 export type AuthMethod = 'password' | 'private_key';
-export type EnvTag = 'prod' | 'staging' | 'dev';
+export type CustomTagColor = 'aqua' | 'cyan' | 'blue' | 'indigo' | 'violet' | 'plum' | 'orchid' | 'pink';
+export type EnvTag = 'none' | 'prod' | 'staging' | 'dev' | (string & {});
+export const BUILTIN_ENV_TAGS = ['none', 'dev', 'staging', 'prod'] as const;
+export const MAX_CUSTOM_ENV_TAGS = 8;
+
+export interface CustomEnvTag {
+  name: string;
+  color: CustomTagColor;
+}
+
+export const CUSTOM_TAG_SWATCHES: Array<{
+  id: CustomTagColor;
+  label: string;
+  dark: string;
+  light: string;
+}> = [
+  { id: 'aqua', label: 'Aqua', dark: '#24C2B2', light: '#0B7A70' },
+  { id: 'cyan', label: 'Cyan', dark: '#38C6F4', light: '#0A7396' },
+  { id: 'blue', label: 'Blue', dark: '#58A6FF', light: '#0969DA' },
+  { id: 'indigo', label: 'Indigo', dark: '#7B88FF', light: '#3D4CD6' },
+  { id: 'violet', label: 'Violet', dark: '#A371F7', light: '#6E40C9' },
+  { id: 'plum', label: 'Plum', dark: '#C366F5', light: '#872BC0' },
+  { id: 'orchid', label: 'Orchid', dark: '#DF5FD9', light: '#9F259A' },
+  { id: 'pink', label: 'Pink', dark: '#F05FA4', light: '#AD2268' },
+];
+
+export interface RemoteDesktopPrefs {
+  protocol: 'auto' | 'rdp' | 'vnc';
+  defaultViewer: 'builtin' | 'external';
+  audio: boolean;
+  mic: boolean;
+  clipboard: boolean;
+  driveShare: boolean;
+  dynamicResize: boolean;
+  multiMon: boolean;
+  viewOnly: boolean;
+  quality: 'best' | 'balanced' | 'low';
+  keepScreenAwake: boolean;
+  orientation: 'auto' | 'landscape' | 'portrait';
+}
+
+export interface RemoteDesktopProbe {
+  osFamily: 'linux' | 'freebsd' | 'windows' | 'macos' | 'android';
+  distro: string;
+  protocol: 'rdp' | 'vnc' | 'unsupported';
+  remotePort: number;
+  ready: boolean;
+  needsSudoPassword: boolean;
+  message: string;
+}
+
+export interface RdpLaunchOptions {
+  username?: string;
+  dynamicResize?: boolean;
+  clipboard?: boolean;
+  audio?: boolean;
+  mic?: boolean;
+  drivePath?: string | null;
+  multiMon?: boolean;
+  quality?: 'best' | 'balanced' | 'low';
+}
+
+export interface VncBridgeInfo {
+  bridgeId: string;
+  wsUrl: string;
+  token: string;
+  localPort: number;
+}
+
+export interface LockCapabilities {
+  platform: string;
+  biometricsAvailable: boolean;
+  nativePasskeyAvailable: boolean;
+  label: string;
+}
+
+export interface LegalMeta {
+  legalVersion: string;
+  updatedAt: string;
+  summaryBullets: string[];
+  urls: { privacy: string; eula: string; tnc: string };
+}
+
+export interface RetentionRequest {
+  id: string;
+  kind: 'never_delete' | 'enable_auto_delete' | 'restore' | 'permanent_wipe';
+  targetDays?: number | null;
+  note: string;
+  status: 'pending' | 'approved' | 'rejected' | 'completed';
+  createdAt: string;
+  resolvedAt?: string | null;
+}
+
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type RecoveryMode = 'easy_recovery' | 'zero_knowledge';
 export type TunnelKind = 'local' | 'remote' | 'dynamic_socks5';
@@ -20,6 +112,7 @@ export interface ConnectionProfile {
   privateKeyPath: string;
   macAddress: string | null;
   keepXrdpRunning: boolean;
+  remoteDesktop?: RemoteDesktopPrefs;
   lastConnected: string | null;
   updatedAt: string;
   deleted: boolean;
@@ -53,6 +146,7 @@ export interface RecycleBinItem {
   detail: string;
   deletedAt: string;
   daysRemaining: number;
+  stage?: 'recycle_bin' | 'archive';
 }
 
 export interface VaultSummaryInfo {
@@ -120,7 +214,12 @@ export interface AppPreferences {
   clipboardClearSecs: number;
   syncServerUrl: string;
   biometricLockEnabled: boolean;
+  appLockTimeoutSecs?: number;
+  autoDisconnectMins?: number;
   flagSecureEnabled: boolean;
+  customEnvTags?: CustomEnvTag[];
+  remoteDesktopDefaults?: RemoteDesktopPrefs;
+  acceptedLegalVersion?: string | null;
 }
 
 export interface HandshakeProgress {

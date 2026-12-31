@@ -37,12 +37,12 @@ export const DEFAULT_PREFS: AppPreferences = {
   monitorIntervalSecs: 2,
   sftpPollSecs: 3,
   clipboardClearSecs: 30,
-  syncServerUrl:
-    typeof window !== 'undefined' && window.location.protocol.startsWith('http')
-      ? window.location.origin
-      : 'https://easyssh.pranavakshit.in',
+  syncServerUrl: 'https://api.pranavakshit.in/easyssh',
   biometricLockEnabled: false,
+  appLockTimeoutSecs: 0,
+  autoDisconnectMins: 0,
   flagSecureEnabled: true,
+  customEnvTags: [],
 };
 
 // In-memory Web client state; mirrored to encrypted IndexedDB cache (non-extractable WebCrypto key)
@@ -83,8 +83,8 @@ export function touchWebLocalChange() {
 
 export function pruneExpiredWebTombstones() {
   const now = Date.now();
-  const purgeMs = 30 * 86400_000;
-  const dropMs = 60 * 86400_000;
+  const purgeMs = 180 * 86400_000; // Day 181+ permanently purged
+  const dropMs = 210 * 86400_000;
   for (const [id, p] of webState.profiles.entries()) {
     if (!p.deleted) continue;
     const dt = Date.parse(p.deletedAt || p.updatedAt || '');
@@ -166,13 +166,15 @@ export function listWebRecycleBin(): RecycleBinItem[] {
     if (p.deleted && !p.purged) {
       const delIso = p.deletedAt || p.updatedAt;
       const elapsed = Math.max(0, Math.floor((now - Date.parse(delIso || new Date().toISOString())) / 86400_000));
+      const stage = elapsed <= 30 ? 'recycle_bin' : 'archive';
       out.push({
         kind: 'profile',
         id: p.id,
         name: p.name,
         detail: `${p.username}@${p.host}:${p.port}`,
         deletedAt: delIso,
-        daysRemaining: Math.max(0, 30 - elapsed),
+        daysRemaining: Math.max(0, (stage === 'recycle_bin' ? 30 : 180) - elapsed),
+        stage,
       });
     }
   }
@@ -180,13 +182,15 @@ export function listWebRecycleBin(): RecycleBinItem[] {
     if (k.deleted && !k.purged) {
       const delIso = k.deletedAt || k.updatedAt;
       const elapsed = Math.max(0, Math.floor((now - Date.parse(delIso || new Date().toISOString())) / 86400_000));
+      const stage = elapsed <= 30 ? 'recycle_bin' : 'archive';
       out.push({
         kind: 'key',
         id: k.id,
         name: k.name,
         detail: k.keyType,
         deletedAt: delIso,
-        daysRemaining: Math.max(0, 30 - elapsed),
+        daysRemaining: Math.max(0, (stage === 'recycle_bin' ? 30 : 180) - elapsed),
+        stage,
       });
     }
   }

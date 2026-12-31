@@ -1,6 +1,26 @@
-import { FolderOpen, ShieldCheck, Trash2 } from 'lucide-react';
+import { FolderOpen, Lock, ShieldCheck, Timer, Trash2 } from 'lucide-react';
+import { getTransport } from '../platform/transport';
 import type { AppPreferences, DataDirStatus, KnownHostEntry, ThemeMode } from '../platform/types';
 import { getSystemPrefersDark } from '../platform/theme';
+
+const AUTO_DISCONNECT_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 0, label: 'Never (Default)' },
+  { value: 5, label: '5 minutes' },
+  { value: 10, label: '10 minutes' },
+  { value: 15, label: '15 minutes' },
+  { value: 30, label: '30 minutes' },
+  { value: 60, label: '1 hour' },
+  { value: 120, label: '2 hours' },
+  { value: 240, label: '4 hours' },
+  { value: 480, label: '8 hours' },
+];
+
+const APP_LOCK_TIMEOUTS: Array<{ value: number; label: string }> = [
+  { value: 0, label: 'Every launch (0s)' },
+  { value: 60, label: 'After 1 minute' },
+  { value: 300, label: 'After 5 minutes' },
+  { value: 900, label: 'After 15 minutes' },
+];
 
 interface SettingsViewProps {
   prefs: AppPreferences;
@@ -22,13 +42,15 @@ export function SettingsView({
   onThemeChange,
 }: SettingsViewProps) {
   const sysDark = getSystemPrefersDark();
+  const isDesktop = getTransport().isDesktop;
+  const legalBase = isDesktop ? (prefs.syncServerUrl || 'https://api.pranavakshit.in/easyssh').replace(/\/+$/, '') : '';
 
   return (
     <div className="page-scroll">
       <div className="page-header">
         <div>
           <h1 className="page-title">Settings</h1>
-          <p className="page-subtitle">Appearance, security defaults, known hosts, and legal information.</p>
+          <p className="page-subtitle">Appearance, security locks, session timeouts, known hosts, and legal docs.</p>
         </div>
       </div>
 
@@ -39,7 +61,7 @@ export function SettingsView({
             <div>
               <strong>Color Theme</strong>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                Applies across Windows, Web, and Android. System is currently{' '}
+                Applies across Windows, Linux, Web, and Android. System is currently{' '}
                 {sysDark ? 'Dark' : 'Light'}.
               </div>
             </div>
@@ -58,6 +80,82 @@ export function SettingsView({
           </div>
         </section>
 
+        <section className="settings-section">
+          <h2>
+            <Lock size={15} style={{ verticalAlign: -2, marginRight: 6 }} />
+            App Lock &amp; Passkey Confirmation (Opt-In)
+          </h2>
+          <div className="settings-row">
+            <div>
+              <strong>Require Biometrics, Passkey, or Password on Launch</strong>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                Off by default. Uses Windows Hello / Linux Polkit, WebAuthn Passkeys, or account password fallback. Active SSH &amp; Remote Desktop sessions stay alive behind lock.
+              </div>
+            </div>
+            <label className="checkbox-row" style={{ flexShrink: 0 }}>
+              <input
+                type="checkbox"
+                checked={Boolean(prefs.biometricLockEnabled)}
+                onChange={(e) => onSavePrefs({ ...prefs, biometricLockEnabled: e.target.checked })}
+              />
+              {prefs.biometricLockEnabled ? 'Enabled' : 'Disabled'}
+            </label>
+          </div>
+          {prefs.biometricLockEnabled && (
+            <div className="settings-row">
+              <div>
+                <strong>Re-lock Timeout</strong>
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                  How quickly EasySSH locks after losing focus or minimizing.
+                </div>
+              </div>
+              <select
+                className="select"
+                style={{ width: 190 }}
+                value={prefs.appLockTimeoutSecs ?? 0}
+                onChange={(e) => onSavePrefs({ ...prefs, appLockTimeoutSecs: Number(e.target.value) })}
+              >
+                {APP_LOCK_TIMEOUTS.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </select>
+            </div>
+          )}
+        </section>
+
+        <section className="settings-section">
+          <h2>
+            <Timer size={15} style={{ verticalAlign: -2, marginRight: 6 }} />
+            Session Timeouts
+          </h2>
+          <div className="settings-row">
+            <div>
+              <strong>Auto-Disconnect Idle Remote Sessions</strong>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                Disconnects idle SSH, VNC, and RDP sessions after real input stops (60s warning banner, skips auto-reconnect, triggers cloud sync). Background polls do not reset the timer.
+              </div>
+            </div>
+            <select
+              className="select"
+              style={{ width: 180 }}
+              value={prefs.autoDisconnectMins ?? 0}
+              onChange={(e) => onSavePrefs({ ...prefs, autoDisconnectMins: Number(e.target.value) })}
+            >
+              {AUTO_DISCONNECT_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </div>
+          {!isDesktop && (
+            <div className="alert alert-warning">
+              <span>
+                <strong>Web Browser Session Policy:</strong> Web sessions automatically sign out after{' '}
+                <strong>5 minutes of inactivity</strong> (with a 60-second warning banner) for security.
+              </span>
+            </div>
+          )}
+        </section>
+
         {dataDirStatus?.dataDir && (
           <section className="settings-section">
             <h2>
@@ -70,7 +168,7 @@ export function SettingsView({
                 <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
                   {dataDirStatus.isPortable
                     ? `Remembered permanently in ${dataDirStatus.markerPath || 'easyssh.data-dir.txt'}.`
-                    : 'Standard per-user Windows AppData folder.'}
+                    : 'Standard per-user desktop application data folder.'}
                 </div>
               </div>
               {dataDirStatus.isPortable && (
@@ -88,12 +186,12 @@ export function SettingsView({
             <div>
               <strong>Sync &amp; Relay Server URL</strong>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                HTTPS only. Signed-out Desktop/Android never contact this server.
+                HTTPS only. Default: <code>https://api.pranavakshit.in/easyssh</code>. Signed-out desktop/Android apps never contact this server.
               </div>
             </div>
             <input
               className="input mono"
-              style={{ width: 280 }}
+              style={{ width: 290 }}
               value={prefs.syncServerUrl}
               onChange={(e) => onSavePrefs({ ...prefs, syncServerUrl: e.target.value })}
               spellCheck={false}
@@ -184,10 +282,13 @@ export function SettingsView({
         <section className="settings-section">
           <h2>Legal &amp; Support</h2>
           <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12.5 }}>
-            <a href="/privacy" style={{ color: 'var(--accent)' }}>Privacy Policy (/privacy)</a>
-            <a href="/eula" style={{ color: 'var(--accent)' }}>EULA (/eula)</a>
-            <a href="/tnc" style={{ color: 'var(--accent)' }}>Terms &amp; Conditions (/tnc)</a>
+            <a href={`${legalBase}/privacy`} target={isDesktop ? '_blank' : undefined} rel="noreferrer" style={{ color: 'var(--accent)' }}>Privacy Policy (/privacy)</a>
+            <a href={`${legalBase}/eula`} target={isDesktop ? '_blank' : undefined} rel="noreferrer" style={{ color: 'var(--accent)' }}>EULA (/eula)</a>
+            <a href={`${legalBase}/tnc`} target={isDesktop ? '_blank' : undefined} rel="noreferrer" style={{ color: 'var(--accent)' }}>Terms &amp; Conditions (/tnc)</a>
             <a href="mailto:support@pranavakshit.in" style={{ color: 'var(--accent)' }}>support@pranavakshit.in</a>
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            EasySSH v{typeof __EASYSSH_VERSION__ === 'string' ? __EASYSSH_VERSION__ : '2.0.0'} · Legal version {prefs.acceptedLegalVersion || 'pending review'}
           </div>
         </section>
       </div>
