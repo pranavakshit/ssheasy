@@ -103,6 +103,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
 
     // Opt-in Biometric App Lock & Credential Manager Passkeys
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.credentials:credentials:1.3.0")
     implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
