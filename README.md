@@ -1,6 +1,6 @@
 # EasySSH
 
-Unified, zero-telemetry, **1:1 feature-parity** SSH & Remote Desktop operations suite (**v2.0.1**, Android `versionCode = 5`) across **Windows 10/11 Desktop**, **Linux / ChromeOS**, **Web PWA**, and **Android (Phone, Tablet, Foldable, Samsung DeX, Desktop Mode, Android TV, ChromeOS & read-only Android Auto)**, backed by a self-hosted Rust server deployed at **`https://api.pranavakshit.in/easyssh`** (with legacy **`https://easyssh.pranavakshit.in`** kept live).
+Unified, zero-telemetry, **1:1 feature-parity** SSH & Remote Desktop operations suite (**v2.0.2** Android `versionCode = 6` with bundled native FreeRDP `3.10.3`; **v2.0.1** Windows & Linux `.deb`/`.AppImage`; **v2.0.0** Oracle server) across **Windows 10/11 Desktop**, **Linux / ChromeOS**, **Web PWA**, and **Android (Phone, Tablet, Foldable, Samsung DeX, Desktop Mode, Android TV, ChromeOS & read-only Android Auto)**, backed by a self-hosted Rust server deployed at **`https://api.pranavakshit.in/easyssh`** (with legacy **`https://easyssh.pranavakshit.in`** kept live).
 
 Evolved from [ssheasy.com](https://ssheasy.com) (`https://github.com/pranavakshit/ssheasy`).
 
@@ -12,7 +12,7 @@ Evolved from [ssheasy.com](https://ssheasy.com) (`https://github.com/pranavakshi
 | **Shared UI (Desktop + Web)** | `easyssh-ui/` | React 18 + TypeScript + Vite (`__EASYSSH_VERSION__`) + `@xterm/xterm` + `@novnc/novnc` built-in VNC viewer + `EnvTagDropdown` (8 unique swatches, delete-to-`NONE`) + `AppLockScreen` (opt-in) + `LegalUpdateModal` + `QuickSwitcherModal` (`Ctrl+K`) + `ClipboardHistoryDrawer` (RAM-only, kill-switch) + 5m Web auto-logout + idle auto-disconnect (`5m–8h`/`Never`) + `180d` Archive + `System / Light / Dark` |
 | **Windows 10/11 & Linux Native App** | `easyssh-desktop/` | Tauri v2 + `russh` (`5s × 2` keepalive) + `russh-sftp` + cross-OS Remote Desktop preflight/repair (`ops.rs`) + loopback 256-bit token-auth `vnc_bridge.rs` + `mstsc.exe` / `xfreerdp3` / `remmina` launchers + `app_lock.rs` (Windows Hello `UserConsentVerifier` + `webauthn.dll` probe; Linux Polkit/`fprintd`) + DPAPI store + `180d` Archive; shipped for Windows `x64`/`arm64` (Installer & Portable) |
 | **Web PWA & Sync/Relay Server** | `easyssh-server/` → `https://api.pranavakshit.in/easyssh` | Rust `axum` + pure-Rust WebAuthn (`ciborium` + `p256` + `ed25519-dalek`) + `/.well-known/assetlinks.json` + path-scoped `X-Forwarded-Prefix: /easyssh` cookies + `180d` retention & configurable `30/60/90/180/365d` inactivity expiry + bidirectional approval (`Never delete ↔ Auto-delete`, `5 req / 30 min`) + `retention` CLI + `GET /v1/legal/meta` + `POST /v1/legal/acknowledge` + zero-log `/ws/ssh` relay + SMTPS (`lettre`) |
-| **Android Adaptive Universal App** | `android-app/` (`in.pranavakshit.easyssh`, `v2.0.0`, `versionCode=4`) | Kotlin + Jetpack Compose, R8-minified V2-signed APKs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `universal`), pure-Kotlin `RfbClient` (VNC/RFB 3.8) + `FreeRdpBridge` adapter (`scripts/build-freerdp-android.sh`), shared `RemoteDesktopChrome` (SAF folder picker select/create, opt-in `RECORD_AUDIO`, PiP, rotate, extra keys, clipboard history + kill-switch), `BiometricPrompt` (`FragmentActivity`) + Credential Manager passkeys, universal `#58A6FF` D-Pad/remote/mouse focus rings (including phones), TV overscan safe margins (`KD-65X7500F`-class), `uiMode\|density` DeX continuity, read-only **Android Auto** (`Monitor` & `Containers` tabs only) |
+| **Android Adaptive Universal App** | `android-app/` (`in.pranavakshit.easyssh`, `v2.0.2`, `versionCode=6`) | Kotlin + Jetpack Compose, R8-minified V2-signed APKs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `universal`), **bundled native FreeRDP `3.10.3` + OpenSSL `3.3.1` + cJSON `v1.7.18` + `libeasyssh-freerdp.so` JNI bridge** (`cliprdr`, `disp`, OpenSLES `rdpsnd`/`audin`, `rdpdr` via `SafFolderSyncHelper`, MediaStore screenshots) + pure-Kotlin `RfbClient` (VNC/RFB 3.8), shared `RemoteDesktopChrome` (SAF folder picker select/create, opt-in `RECORD_AUDIO`, PiP, rotate, extra keys, clipboard history + kill-switch), `LegalDocDialog` (hardened `WebView`), `BiometricPrompt` (`FragmentActivity`) + Credential Manager passkeys, universal `#58A6FF` D-Pad/remote/mouse focus rings (including phones), TV overscan safe margins (`KD-65X7500F`-class), `uiMode\|density` DeX continuity, read-only **Android Auto** (`Monitor` & `Containers` tabs only) |
 | **Legacy Fallback** | `EasySSH/`, `web/`, `proxy/` | Original WPF (`SSH.NET 2026.0.1`) and upstream Go/WASM reference kept intact |
 
 ## Key `v2.0.0` Features
@@ -58,29 +58,32 @@ Set-Location android-app
 .\gradlew.bat testDebugUnitTest assembleRelease
 ```
 
-### WSL2 Prerequisites (FreeRDP 3.x `.so` Native Libs & Linux `.deb` / `.AppImage`)
+### WSL2 Build Notes (FreeRDP 3.10.3 `.so` Native Libs & Linux `.deb` / `.AppImage`)
 
-Run once inside WSL2 `Ubuntu`:
+Prerequisites (installed once in WSL2 `Ubuntu`):
 ```bash
-sudo apt update && sudo apt install -y build-essential cmake ninja-build nasm pkg-config unzip curl openjdk-17-jdk libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf fuse libfuse2
+sudo apt update && sudo apt install -y build-essential cmake ninja-build nasm pkg-config unzip curl openjdk-17-jdk libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
 ./scripts/build-freerdp-android.sh
 ```
+Third-party notices for the bundled Android native libraries live under `docs/legal/third-party/` (`FREERDP-APACHE-2.0.txt`, `OPENSSL-APACHE-2.0.txt`, `CJSON-MIT.txt`).
 
 ## Release Artifacts (`releases/`)
 
-All historical (`1.1.0`, `1.1.1`, `2.0.0`) and current (`2.0.1`) binaries are retained side-by-side and indexed in `releases/SHA256SUMS.txt` (28 entries):
+All historical (`1.1.0`, `1.1.1`, `2.0.0`, `2.0.1`) and current (`2.0.2` Android) binaries are retained side-by-side and indexed in `releases/SHA256SUMS.txt` (**34 entries**):
 
-- **Latest (`v2.0.1`, Android `versionCode = 5` — In-App Legal Document Viewers):**
+- **Latest Android (`v2.0.2`, `versionCode = 6` — Bundled Native FreeRDP `3.10.3` + `libeasyssh-freerdp.so` JNI Bridge + `SafFolderSyncHelper`):**
+  - `releases/android/EasySSH-2.0.2-arm64-v8a.apk` (`18,864,206 bytes`, 7 `.so` libs, verified cold launch on Mi 11X `PID 823`, `256ms`, `0` crashes)
+  - `releases/android/EasySSH-2.0.2-armeabi-v7a.apk` (`16,074,532 bytes`, 7 `.so` libs)
+  - `releases/android/EasySSH-2.0.2-x86_64.apk` (`19,034,893 bytes`, 7 `.so` libs)
+  - `releases/android/EasySSH-2.0.2-universal.apk` (`40,696,774 bytes`, 21 `.so` libs across all 3 ABIs)
+- **Latest Windows & Linux (`v2.0.1` — In-App Legal Document Viewer):**
   - `releases/windows/x64/EasySSH_2.0.1_x64-setup.exe` (`5,168,710 bytes`)
   - `releases/windows/x64/EasySSH_2.0.1_x64-portable.exe` (`17,987,584 bytes`)
   - `releases/windows/arm64/EasySSH_2.0.1_arm64-setup.exe` (`4,687,869 bytes`)
   - `releases/windows/arm64/EasySSH_2.0.1_arm64-portable.exe` (`15,095,808 bytes`)
-  - `releases/android/EasySSH-2.0.1-arm64-v8a.apk` (`6,616,111 bytes`, V2 signed, R8 minified, verified cold launch on Mi 11X `PID 30140`, `214ms`)
-  - `releases/android/EasySSH-2.0.1-armeabi-v7a.apk` (`6,616,111 bytes`)
-  - `releases/android/EasySSH-2.0.1-x86_64.apk` (`6,616,111 bytes`)
-  - `releases/android/EasySSH-2.0.1-universal.apk` (`6,616,111 bytes`)
-- **Retained Previous Releases:** `v2.0.0` (`vc=4`, 8 binaries), `v1.1.1` (`vc=3`, 6 binaries), and `v1.1.0` (`vc=2`, 6 binaries).
-- *Note:* Native FreeRDP `.so` libraries (`scripts/build-freerdp-android.sh`) and Linux `.deb`/`.AppImage` packages are ready to compile as soon as the one-time WSL2 `sudo apt install` above is run.
+  - `releases/linux/EasySSH_2.0.1_amd64.deb` (`8,893,794 bytes`)
+  - `releases/linux/EasySSH_2.0.1_amd64.AppImage` (`86,895,096 bytes`)
+- **Retained Previous Releases:** `v2.0.1` Android (`vc=5`, 4 APKs), `v2.0.0` (`vc=4`, 8 binaries), `v1.1.1` (`vc=3`, 6 binaries), and `v1.1.0` (`vc=2`, 6 binaries).
 
 ## Security Highlights
 

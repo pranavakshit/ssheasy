@@ -8,6 +8,7 @@
 -keep class in.pranavakshit.easyssh.security.** { *; }
 -keep class in.pranavakshit.easyssh.auto.** { *; }
 -keep class in.pranavakshit.easyssh.services.** { *; }
+-keep class in.pranavakshit.easyssh.remote.** { *; }
 
 # Gson reflection
 -keep class sun.misc.Unsafe { *; }

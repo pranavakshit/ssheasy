@@ -21,3 +21,4 @@ android-app/*.jks
 android-app/keystore.properties
 android-app/app/*.keystore
 android-app/app/*.jks
+android-app/app/src/main/jniLibs/**/*.so

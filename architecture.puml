@@ -11,21 +11,22 @@ actor "Web Browser User" as user_web
 actor "Android / TV / DeX\nUser" as user_android
 actor "Android Auto\nHead Unit" as car_unit
 
-package "Shared Core & Frontend (v2.0.1)" {
+package "Shared Core & Frontend (v2.0.2 source; v2.0.1 Win/Linux)" {
   component "easyssh-core (Rust)\nModels (180d Archive, CustomTagColor 8 Swatches,\nNONE Default, RemoteDesktopPrefs), ShellQuote,\nSSRF, Parsers, TOFU, Argon2id/AES-GCM,\nCanonical Vault Hash (EASYSSH-CUSTOM-TAGS-V1)" as core_lib
   component "easyssh-ui (React + TS + Vite)\nauthStore (api.pranavakshit.in/easyssh),\n1-Click Cross-OS RD + VncViewerView (@novnc/novnc),\nEnvTagDropdown (8 Unique Swatches, Delete->NONE),\nAppLockScreen (Opt-In) + 5m Web Auto-Logout,\nIdle Auto-Disconnect (5m-8h/Never), QuickSwitcher (Ctrl+K),\nClipboardHistoryDrawer, LegalUpdateModal,\nLegalDocModal (sandboxed live URL HTML), 180d Archive,\nDisabled Browser RD Card, Win 07/08/09 Overlays, Skeletons" as ui_shared
   database "Browser IndexedDB (Web)\nNon-extractable WebCrypto Key\n& Encrypted Vault Cache" as web_idb
 }
 
 package "Windows & Linux Native Clients (easyssh-desktop v2.0.1)" {
-  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops, ops.rs Cross-OS RD Probe,\nLoopback Auth vnc_bridge.rs (256-bit token),\napp_lock.rs (UserConsentVerifier + webauthn.dll / Polkit),\n180d Recycle Bin/Archive, Custom Tags, Portable Picker" as desktop_tauri
+  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops, ops.rs Cross-OS RD Probe,\nLoopback Auth vnc_bridge.rs (256-bit token),\napp_lock.rs (UserConsentVerifier + webauthn.dll / Polkit),\n180d Recycle Bin/Archive, Custom Tags, Portable Picker\nWindows x64/arm64 (.exe) + Linux amd64 (.deb/.AppImage)" as desktop_tauri
   database "Windows DPAPI / OS Store\nvault_local.json, sync secret,\nrefresh & 2FA trust tokens" as dpapi
   component "mstsc.exe / xfreerdp3\n/ remmina (Loopback :0)" as rdp_client
   artifact "Offline .easyssh\nEncrypted Backup" as offline_file
 }
 
-package "Android Adaptive Universal Client (in.pranavakshit.easyssh v2.0.1 / vc=5)" {
-  component "Compose App (Kotlin, R8 Release)\nPhone/Tablet/TV (KD-65X7500F Overscan)/DeX/ChromeOS,\nUniversal D-Pad+Mouse Focus Rings (#58A6FF),\nPure-Kotlin RfbClient (VNC) + FreeRdpBridge Adapter,\nRemoteDesktopChrome (SAF Folder, Opt-In Mic, PiP, Clip),\nAppLockScreen (BiometricPrompt + Credential Manager),\nLegalUpdateDialog + LegalDocDialog (hardened WebView),\n8-Swatch Tags, 180d Archive, Auto-Sync" as android_app
+package "Android Adaptive Universal Client (in.pranavakshit.easyssh v2.0.2 / vc=6)" {
+  component "Compose App (Kotlin, R8 Release)\nPhone/Tablet/TV (KD-65X7500F Overscan)/DeX/ChromeOS,\nUniversal D-Pad+Mouse Focus Rings (#58A6FF),\nPure-Kotlin RfbClient (VNC) + FreeRdpBridge JNI,\nSafFolderSyncHelper (SAF<->rdp-share + PNG Screenshots),\nRemoteDesktopChrome (SAF Folder, Opt-In Mic, PiP, Clip),\nAppLockScreen (BiometricPrompt + Credential Manager),\nLegalUpdateDialog + LegalDocDialog (hardened WebView),\n8-Swatch Tags, 180d Archive, Auto-Sync" as android_app
+  component "Bundled FreeRDP 3.10.3 Native Stack (3 ABIs)\nlibeasyssh-freerdp.so (Apache-2.0 JNI, 16KB aligned),\nlibfreerdp3.so, libfreerdp-client3.so, libwinpr3.so,\nOpenSSL 3.3.1 (libcrypto/libssl), cJSON 1.7.18" as freerdp_native
   database "Android Keystore\nAES-256-GCM (creds, keys,\nsync secret, RT & 2FA trust)" as keystore
   component "KeepAliveService\n(Foreground Notification)" as keepalive
   component "EasySshCarAppService\n(Read-Only Monitor &\nContainers Tabs Only)" as auto_svc
@@ -93,6 +94,8 @@ user_android -[#A371F7]-> android_app : Touch / D-Pad / Remote / Mouse
 android_app -[#BC8CFF]-> keystore : Encrypts creds/keys/tokens
 android_app -[#E3B341]-> keepalive : Keeps sessions alive
 android_app -[#58A6FF]-> target_ssh : Direct TCP SSHJ/SFTP/Ops/VNC/RDP
+android_app -[#00ACC1]-> freerdp_native : JNI (GDI RGBA32, cliprdr, disp, OpenSLES, rdpdr)
+freerdp_native -[#7CB342]-> target_ssh : Loopback RDP (:0 -> :3389)
 android_app -[#F78166]-> rdp_ext : Optional rdp:// / vnc:// Intent
 android_app -[#79C0FF]-> api_sync : Optional HTTPS Sync / Passkeys
 android_app -[#C5E1A5]-> offline_file : SAF .easyssh Backup

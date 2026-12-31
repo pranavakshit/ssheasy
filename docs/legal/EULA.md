@@ -2,7 +2,7 @@
 
 **Effective Date:** December 31, 2026  
 **Legal Version:** `2026-12-31.1`  
-**Product Version:** `2.0.1`  
+**Product Version:** `2.0.2`  
 **Supported Clients:** Windows 10/11 (`x64`/`arm64`), Linux (`.deb`/`.AppImage`), Android (Phone, Tablet, Foldable, Samsung DeX, Desktop Mode, Android TV, ChromeOS), Android Auto (read-only companion), and Web PWA (`https://easyssh.pranavakshit.in`)  
 **Licensor:** Pranav Akshit (Individual Developer), Jammu, Jammu & Kashmir, India  
 **Support Contact:** `pranav@pranavakshit.in` / `support@pranavakshit.in`
