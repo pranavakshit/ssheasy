@@ -496,6 +496,28 @@ object CrossPlatformVaultCrypto {
             writeOptStr(out, k.passphrase)
         }
 
+        // Append customEnvTags only when non-empty so v1.1.x vaults preserve identical hashes.
+        val prefsObj = root.get("preferences")?.takeIf { it.isJsonObject }?.asJsonObject
+        val tagMap = LinkedHashMap<String, String>()
+        prefsObj?.getAsJsonArray("customEnvTags")?.forEach { el ->
+            if (!el.isJsonObject) return@forEach
+            val obj = el.asJsonObject
+            val rawName = optNonEmpty(obj.get("name")) ?: return@forEach
+            val normName = rawName.trim().replace(Regex("\\s+"), " ").lowercase()
+            if (normName.isEmpty() || tagMap.containsKey(normName)) return@forEach
+            val color = optNonEmpty(obj.get("color"))?.trim()?.lowercase() ?: "violet"
+            tagMap[normName] = color
+        }
+        val sortedTags = tagMap.entries.sortedBy { it.key }
+        if (sortedTags.isNotEmpty()) {
+            out.write("EASYSSH-CUSTOM-TAGS-V1\u0000".toByteArray(Charsets.UTF_8))
+            writeU32Be(out, sortedTags.size)
+            for ((name, color) in sortedTags) {
+                writeOptStr(out, name)
+                writeOptStr(out, color)
+            }
+        }
+
         val digest = MessageDigest.getInstance("SHA-256").digest(out.toByteArray())
         return digest.joinToString("") { "%02x".format(it) }
     }

@@ -72,6 +72,76 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("App Lock & Session Timeouts", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Require Biometrics / Passkey / Password", style = MaterialTheme.typography.bodyMedium)
+                            Text("Off by default. Keeps SSH & Remote Desktop alive behind lock.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = prefs.biometricLockEnabled,
+                            onCheckedChange = { viewModel.updatePreferences(prefs.copy(biometricLockEnabled = it)) },
+                        )
+                    }
+                    if (prefs.biometricLockEnabled) {
+                        Text("Re-lock Timeout", style = MaterialTheme.typography.labelMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0 to "0s", 60 to "1m", 300 to "5m", 900 to "15m").forEach { (secs, lbl) ->
+                                FilterChip(
+                                    selected = prefs.appLockTimeoutSecs == secs,
+                                    onClick = { viewModel.updatePreferences(prefs.copy(appLockTimeoutSecs = secs)) },
+                                    label = { Text(lbl) },
+                                )
+                            }
+                        }
+                    }
+                    Text("Auto-Disconnect Idle Remote Sessions", style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(0 to "Never", 5 to "5m", 15 to "15m", 30 to "30m", 60 to "1h").forEach { (mins, lbl) ->
+                            FilterChip(
+                                selected = prefs.autoDisconnectMins == mins,
+                                onClick = { viewModel.updatePreferences(prefs.copy(autoDisconnectMins = mins)) },
+                                label = { Text(lbl) },
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(10 to "10m", 120 to "2h", 240 to "4h", 480 to "8h").forEach { (mins, lbl) ->
+                            FilterChip(
+                                selected = prefs.autoDisconnectMins == mins,
+                                onClick = { viewModel.updatePreferences(prefs.copy(autoDisconnectMins = mins)) },
+                                label = { Text(lbl) },
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Keep Screen Awake in Terminal", style = MaterialTheme.typography.bodyMedium)
+                            Text("Prevents display sleep while monitoring logs or typing.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = prefs.keepScreenAwakeTerminal,
+                            onCheckedChange = { viewModel.updatePreferences(prefs.copy(keepScreenAwakeTerminal = it)) },
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, extra.border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Privacy & Security", style = MaterialTheme.typography.titleMedium)
                     OutlinedTextField(
                         value = prefs.syncServerUrl,
@@ -87,7 +157,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Block Screenshots (FLAG_SECURE)", style = MaterialTheme.typography.bodyMedium)
-                            Text("Applied on sensitive screens in Phase 7.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Prevents screenshots & recents previews on sensitive screens.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(
                             checked = prefs.flagSecureEnabled,

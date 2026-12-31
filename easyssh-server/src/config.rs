@@ -170,7 +170,7 @@ impl AppConfig {
     }
 
     pub fn is_origin_allowed(&self, origin: &str) -> bool {
-        if origin == self.allowed_origin {
+        if origin == self.allowed_origin || origin == "https://api.pranavakshit.in" {
             return true;
         }
         if self.allow_dev_origin

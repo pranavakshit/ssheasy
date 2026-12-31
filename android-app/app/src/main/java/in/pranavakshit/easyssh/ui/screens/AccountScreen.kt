@@ -78,7 +78,12 @@ fun AccountScreen(
     val syncError by viewModel.syncError.collectAsState()
     val recycleProfiles by viewModel.recycleProfiles.collectAsState()
     val recycleKeys by viewModel.recycleKeys.collectAsState()
+    val isOwner by viewModel.isOwner.collectAsState()
+    val neverDeleteApproved by viewModel.neverDeleteApproved.collectAsState()
+    val inactivityDeleteDays by viewModel.inactivityDeleteDays.collectAsState()
+    val retentionRemaining by viewModel.retentionRequestsRemaining.collectAsState()
     val recycleCount = recycleProfiles.size + recycleKeys.size
+    var retentionNote by remember { mutableStateOf("") }
 
     var authTab by remember { mutableStateOf("login") } // login | register | forgot | reset
     var email by remember { mutableStateOf("") }
@@ -502,7 +507,76 @@ fun AccountScreen(
                             Button(
                                 colors = ButtonDefaults.buttonColors(containerColor = extra.danger),
                                 onClick = { viewModel.deleteAccountPermanently() },
-                            ) { Text("Schedule Account Deletion (30d)") }
+                            ) { Text("Schedule Account Deletion (180d)") }
+                        }
+                    }
+
+                    // Privacy & Retention Lifecycle Card
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, extra.border),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "Privacy & Retention${if (isOwner) " (Owner — Unrestricted)" else ""}",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                "Deleted items: Recycle Bin (Days 0–30) → Extended Archive (Days 31–180) → Permanent wipe (Day 181). " +
+                                    "Inactivity auto-delete: ${if (neverDeleteApproved) "Never (Approved)" else "${inactivityDeleteDays ?: 365} days"}.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (isOwner || !neverDeleteApproved) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(30, 60, 90, 180, 365).forEach { d ->
+                                        FilterChip(
+                                            selected = !neverDeleteApproved && (inactivityDeleteDays ?: 365) == d,
+                                            onClick = { viewModel.updateInactivityDays(d) },
+                                            label = { Text("${d}d") },
+                                        )
+                                    }
+                                    if (isOwner) {
+                                        FilterChip(
+                                            selected = neverDeleteApproved,
+                                            onClick = { viewModel.updateInactivityDays(null) },
+                                            label = { Text("Never") },
+                                        )
+                                    }
+                                }
+                            }
+                            if (!isOwner) {
+                                Text(
+                                    "Requests remaining: $retentionRemaining / 5 per 30 min",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedTextField(
+                                    value = retentionNote,
+                                    onValueChange = { retentionNote = it },
+                                    label = { Text("Optional note for request") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (neverDeleteApproved) {
+                                    OutlinedButton(
+                                        enabled = retentionRemaining > 0,
+                                        onClick = {
+                                            viewModel.submitRetentionRequest("enable_auto_delete", 365, retentionNote)
+                                            retentionNote = ""
+                                        },
+                                    ) { Text("Request Switch Back to Auto-Delete (365d)") }
+                                } else {
+                                    OutlinedButton(
+                                        enabled = retentionRemaining > 0,
+                                        onClick = {
+                                            viewModel.submitRetentionRequest("never_delete", null, retentionNote)
+                                            retentionNote = ""
+                                        },
+                                    ) { Text("Request Never-Delete Exemption") }
+                                }
+                            }
                         }
                     }
                 } else {

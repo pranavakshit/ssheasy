@@ -299,4 +299,114 @@ object OpsParsers {
             if (match != null) c.copy(cpuPct = match.first, memUsage = match.second) else c
         }
     }
+
+    data class RemoteDesktopProbe(
+        val osFamily: String = "linux", // linux | freebsd | windows | macos | android
+        val distro: String = "",
+        val protocol: String = "rdp", // rdp | vnc | unsupported
+        val remotePort: Int = 3389,
+        val ready: Boolean = false,
+        val needsSudoPassword: Boolean = false,
+        val message: String = "",
+    )
+
+    val REMOTE_DESKTOP_PROBE_SCRIPT = """
+UNAME="$(uname -s 2>/dev/null || echo Unknown)"
+DISTRO=""
+OS_FAM="linux"
+PROTO="rdp"
+RPORT=3389
+READY="no"
+NEEDS_SUDO="no"
+MSG=""
+if [ -n "${'$'}PREFIX" ] && echo "${'$'}PREFIX" | grep -q "com.termux"; then
+  OS_FAM="android"
+  DISTRO="Termux Android"
+  PROTO="vnc"
+  RPORT=5900
+  if command -v vncserver >/dev/null 2>&1 || pgrep -f Xvnc >/dev/null 2>&1; then READY="yes"; fi
+  MSG="Android Termux uses VNC (:5900) or scrcpy/ADB for full screen mirroring."
+elif [ "${'$'}UNAME" = "Darwin" ]; then
+  OS_FAM="macos"
+  DISTRO="macOS $(sw_vers -productVersion 2>/dev/null || echo '')"
+  PROTO="vnc"
+  RPORT=5900
+  if nc -z 127.0.0.1 5900 >/dev/null 2>&1 || lsof -iTCP:5900 -sTCP:LISTEN >/dev/null 2>&1; then READY="yes"; fi
+  MSG="macOS uses built-in Screen Sharing (VNC :5900)."
+elif [ "${'$'}UNAME" = "FreeBSD" ]; then
+  OS_FAM="freebsd"
+  DISTRO="FreeBSD"
+  if service xrdp status >/dev/null 2>&1; then READY="yes"; fi
+elif echo "${'$'}UNAME" | grep -qiE "MINGW|MSYS|CYGWIN|Windows"; then
+  OS_FAM="windows"
+  DISTRO="Windows"
+  if netstat -an 2>/dev/null | grep -q ":3389"; then READY="yes"; fi
+else
+  if [ -r /etc/os-release ]; then DISTRO="$(grep '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"')"; fi
+  if [ "$(id -u)" != "0" ] && ! sudo -n true >/dev/null 2>&1; then NEEDS_SUDO="yes"; fi
+  if command -v xrdp >/dev/null 2>&1 && (ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -q ":3389"; then
+    READY="yes"
+    MSG="XRDP is installed and listening on :3389."
+  else
+    MSG="Ready to install/repair XRDP + Xfce + D-Bus/TLS anti-crash fix."
+  fi
+fi
+echo "OS_FAM=${'$'}OS_FAM"
+echo "DISTRO=${'$'}DISTRO"
+echo "PROTO=${'$'}PROTO"
+echo "RPORT=${'$'}RPORT"
+echo "READY=${'$'}READY"
+echo "NEEDS_SUDO=${'$'}NEEDS_SUDO"
+echo "MSG=${'$'}MSG"
+""".trimIndent()
+
+    fun parseRemoteDesktopProbe(raw: String): RemoteDesktopProbe {
+        val m = HashMap<String, String>()
+        raw.lines().forEach { line ->
+            val i = line.indexOf('=')
+            if (i > 0) m[line.substring(0, i).trim()] = line.substring(i + 1).trim()
+        }
+        return RemoteDesktopProbe(
+            osFamily = m["OS_FAM"].orEmpty().ifEmpty { "linux" },
+            distro = m["DISTRO"].orEmpty(),
+            protocol = m["PROTO"].orEmpty().ifEmpty { "rdp" },
+            remotePort = m["RPORT"]?.toIntOrNull() ?: 3389,
+            ready = m["READY"].equals("yes", ignoreCase = true),
+            needsSudoPassword = m["NEEDS_SUDO"].equals("yes", ignoreCase = true),
+            message = m["MSG"].orEmpty(),
+        )
+    }
+
+    fun buildRemoteDesktopSetupScript(osFamily: String): String = when (osFamily.lowercase()) {
+        "macos" -> "sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -activate -configure -access -on -restart -agent -privs -all || true"
+        "android" -> "pkg install -y tigervnc xfce4 || true; vncserver :1 -geometry 1280x720 || true"
+        else -> listOf(
+            "set -e",
+            "SUDO=''; if [ \"$(id -u)\" != '0' ]; then SUDO='sudo -n'; fi",
+            "if ! command -v xrdp >/dev/null 2>&1 || ! command -v startxfce4 >/dev/null 2>&1; then",
+            "  if command -v apt-get >/dev/null 2>&1; then ${'$'}SUDO apt-get update && ${'$'}SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y xrdp xorgxrdp xfce4 xfce4-goodies dbus-x11;",
+            "  elif command -v dnf >/dev/null 2>&1; then ${'$'}SUDO dnf install -y epel-release || true; ${'$'}SUDO dnf install -y xrdp xorgxrdp xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal dbus-x11;",
+            "  elif command -v yum >/dev/null 2>&1; then ${'$'}SUDO yum install -y epel-release || true; ${'$'}SUDO yum install -y xrdp xorgxrdp xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal dbus-x11;",
+            "  elif command -v pacman >/dev/null 2>&1; then ${'$'}SUDO pacman -Sy --noconfirm xrdp xfce4 xfce4-goodies xorg-server dbus;",
+            "  elif command -v zypper >/dev/null 2>&1; then ${'$'}SUDO zypper -n install xrdp xorgxrdp xfce4-session xfwm4 xfce4-panel dbus-1-x11;",
+            "  elif command -v apk >/dev/null 2>&1; then ${'$'}SUDO apk add xrdp xorgxrdp xfce4 dbus-x11 xorg-server font-noto;",
+            "  elif command -v pkg >/dev/null 2>&1; then ${'$'}SUDO pkg install -y xrdp xorgxrdp xfce; fi",
+            "fi",
+            "if getent group ssl-cert >/dev/null 2>&1; then ${'$'}SUDO usermod -aG ssl-cert xrdp 2>/dev/null || ${'$'}SUDO adduser xrdp ssl-cert 2>/dev/null || true; fi",
+            "cat > \"${'$'}HOME/.xsession\" <<'EOF_XS'",
+            "#!/bin/sh",
+            "unset DBUS_SESSION_BUS_ADDRESS SESSION_MANAGER XDG_SESSION_ID",
+            "export XDG_CURRENT_DESKTOP=XFCE",
+            "exec dbus-run-session -- startxfce4",
+            "EOF_XS",
+            "chmod +x \"${'$'}HOME/.xsession\"",
+            "if [ -f /etc/xrdp/startwm.sh ]; then",
+            "  ${'$'}SUDO sh -c 'grep -q EASYSSH_DBUS_FIX /etc/xrdp/startwm.sh || (printf \"#!/bin/sh\\n# EASYSSH_DBUS_FIX\\nunset DBUS_SESSION_BUS_ADDRESS SESSION_MANAGER XDG_SESSION_ID\\nif [ -x \\\"\\${'$'}HOME/.xsession\\\" ]; then exec \\\"\\${'$'}HOME/.xsession\\\"; fi\\nexec dbus-run-session -- startxfce4\\n\" > /etc/xrdp/startwm.sh && chmod 755 /etc/xrdp/startwm.sh)'",
+            "fi",
+            "if command -v systemctl >/dev/null 2>&1; then ${'$'}SUDO systemctl enable xrdp xrdp-sesman 2>/dev/null || true; ${'$'}SUDO systemctl restart xrdp-sesman xrdp 2>/dev/null || ${'$'}SUDO systemctl restart xrdp; fi",
+            "if command -v rc-service >/dev/null 2>&1; then ${'$'}SUDO rc-update add xrdp default 2>/dev/null || true; ${'$'}SUDO rc-service xrdp restart; fi",
+            "for i in 1 2 3 4 5 6 7 8 9 10; do (ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -q ':3389' && echo 'READY:3389' && exit 0; sleep 1; done",
+            "echo 'SETUP_DONE'",
+        ).joinToString("\n")
+    }
 }

@@ -74,9 +74,22 @@ fun TerminalScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
     val reconnectExhausted by viewModel.reconnectExhausted.collectAsState()
     val rttMs by viewModel.rttMs.collectAsState()
     val version by viewModel.terminalVersion.collectAsState()
+    val prefs by viewModel.preferences.collectAsState()
     val extra = LocalEasySSHColors.current
     val context = LocalContext.current
     val density = LocalDensity.current
+    val activity = context as? android.app.Activity
+
+    DisposableEffect(prefs.keepScreenAwakeTerminal) {
+        if (prefs.keepScreenAwakeTerminal) {
+            activity?.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     var fontSp by remember { mutableFloatStateOf(12f) }
     var ctrlSticky by remember { mutableStateOf(false) }
@@ -100,6 +113,7 @@ fun TerminalScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
     val baselineOffset = remember(textPaint) { -textPaint.fontMetrics.ascent + 1f }
 
     fun sendBytesWithMods(raw: ByteArray) {
+        viewModel.bumpRemoteActivity()
         if (raw.size == 1 && (ctrlSticky || altSticky)) {
             var b = raw[0].toInt() and 0xFF
             if (ctrlSticky && b in 64..127) {
@@ -127,7 +141,7 @@ fun TerminalScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(activeProfile?.name ?: "Terminal", maxLines = 1)
-                        activeProfile?.let { EnvTagBadge(it.envTag) }
+                        activeProfile?.let { EnvTagBadge(it.envTag, prefs.customEnvTags) }
                         if (isConnected) {
                             rttMs?.let {
                                 Text(

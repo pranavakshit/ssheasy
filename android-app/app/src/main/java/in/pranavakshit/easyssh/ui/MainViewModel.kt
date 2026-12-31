@@ -12,13 +12,18 @@ import `in`.pranavakshit.easyssh.data.AppPreferences
 import `in`.pranavakshit.easyssh.data.AuthMethod
 import `in`.pranavakshit.easyssh.data.AuthSessionStore
 import `in`.pranavakshit.easyssh.data.ConnectionProfile
-import `in`.pranavakshit.easyssh.data.EnvTag
+import `in`.pranavakshit.easyssh.data.CustomEnvTag
+import `in`.pranavakshit.easyssh.data.CustomTagColor
+import `in`.pranavakshit.easyssh.data.EnvTags
 import `in`.pranavakshit.easyssh.data.HostKeyVerificationResult
 import `in`.pranavakshit.easyssh.data.KeyManager
 import `in`.pranavakshit.easyssh.data.KnownHostsStore
 import `in`.pranavakshit.easyssh.data.PreferencesManager
 import `in`.pranavakshit.easyssh.data.ProfileManager
+import `in`.pranavakshit.easyssh.data.RemoteDesktopPrefs
 import `in`.pranavakshit.easyssh.data.StoredKeyRecord
+import `in`.pranavakshit.easyssh.ui.components.ClipboardItem
+import `in`.pranavakshit.easyssh.ui.components.LegalMetaInfo
 import `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto
 import `in`.pranavakshit.easyssh.security.CryptoManager
 import `in`.pranavakshit.easyssh.security.VaultSummary
@@ -100,6 +105,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _deletionScheduledAt = MutableStateFlow<String?>(null)
     val deletionScheduledAt = _deletionScheduledAt.asStateFlow()
+
+    private val _selfCancelAllowed = MutableStateFlow(true)
+    val selfCancelAllowed = _selfCancelAllowed.asStateFlow()
+
+    private val _isOwner = MutableStateFlow(false)
+    val isOwner = _isOwner.asStateFlow()
+
+    private val _neverDeleteApproved = MutableStateFlow(false)
+    val neverDeleteApproved = _neverDeleteApproved.asStateFlow()
+
+    private val _inactivityDeleteDays = MutableStateFlow<Int?>(365)
+    val inactivityDeleteDays = _inactivityDeleteDays.asStateFlow()
+
+    private val _lastActivityAt = MutableStateFlow<String?>(null)
+    val lastActivityAt = _lastActivityAt.asStateFlow()
+
+    private val _retentionRequestsRemaining = MutableStateFlow(5)
+    val retentionRequestsRemaining = _retentionRequestsRemaining.asStateFlow()
+
+    private val _acceptedLegalVersion = MutableStateFlow<String?>(null)
+    val acceptedLegalVersion = _acceptedLegalVersion.asStateFlow()
+
+    private val _pendingLegalMeta = MutableStateFlow<LegalMetaInfo?>(null)
+    val pendingLegalMeta = _pendingLegalMeta.asStateFlow()
+
+    private val _legalAckBusy = MutableStateFlow(false)
+    val legalAckBusy = _legalAckBusy.asStateFlow()
+
+    private val _appLocked = MutableStateFlow(prefsManager.flow.value.biometricLockEnabled)
+    val appLocked = _appLocked.asStateFlow()
+
+    private val _clipboardHistory = MutableStateFlow<List<ClipboardItem>>(emptyList())
+    val clipboardHistory = _clipboardHistory.asStateFlow()
+
+    private val _clipboardKillSwitch = MutableStateFlow(false)
+    val clipboardKillSwitch = _clipboardKillSwitch.asStateFlow()
+
+    private val _remoteIdleWarnSecs = MutableStateFlow<Int?>(null)
+    val remoteIdleWarnSecs = _remoteIdleWarnSecs.asStateFlow()
+
+    @Volatile
+    private var lastRemoteActivityMs: Long = System.currentTimeMillis()
+    @Volatile
+    private var backgroundedAtMs: Long? = null
+
+    private val _activeRemoteDesktop = MutableStateFlow<Triple<String, Int, Int>?>(null) // protocol, localPort, remotePort
+    val activeRemoteDesktop = _activeRemoteDesktop.asStateFlow()
 
     private val _vaultVersion = MutableStateFlow(0L)
     val vaultVersion = _vaultVersion.asStateFlow()
@@ -219,13 +271,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         KeepAliveService.onDisconnectRequested = {
             disconnect()
         }
+        SessionHub.setAppLocked(_appLocked.value)
         viewModelScope.launch {
             try {
                 if (tryRefreshSessionSync() && _deletionScheduledAt.value == null) {
                     syncNowInternal("launch")
+                    loadRetentionAndLegalMeta()
                 }
             } finally {
                 _authChecking.value = false
+            }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(1000L)
+                val mins = preferences.value.autoDisconnectMins
+                val hasActive = _isConnected.value || _activeRemoteDesktop.value != null
+                if (mins <= 0 || !hasActive) {
+                    _remoteIdleWarnSecs.value = null
+                    continue
+                }
+                val remMs = mins * 60_000L - (System.currentTimeMillis() - lastRemoteActivityMs)
+                if (remMs <= 0L) {
+                    _remoteIdleWarnSecs.value = null
+                    disconnect(syncAfter = true)
+                    _authMessage.value = "Auto-disconnected idle session after ${mins} min."
+                } else if (remMs <= 60_000L) {
+                    _remoteIdleWarnSecs.value = ((remMs + 999L) / 1000L).toInt()
+                } else {
+                    _remoteIdleWarnSecs.value = null
+                }
             }
         }
         viewModelScope.launch {
@@ -236,6 +311,228 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    fun bumpRemoteActivity() {
+        lastRemoteActivityMs = System.currentTimeMillis()
+        _remoteIdleWarnSecs.value = null
+    }
+
+    fun onAppBackgrounded() {
+        backgroundedAtMs = System.currentTimeMillis()
+    }
+
+    fun onAppResumed() {
+        val bg = backgroundedAtMs ?: return
+        backgroundedAtMs = null
+        if (preferences.value.biometricLockEnabled) {
+            val timeoutMs = preferences.value.appLockTimeoutSecs * 1000L
+            if (System.currentTimeMillis() - bg >= timeoutMs) {
+                _appLocked.value = true
+                SessionHub.setAppLocked(true)
+            }
+        }
+    }
+
+    fun unlockApp() {
+        _appLocked.value = false
+        SessionHub.setAppLocked(false)
+    }
+
+    fun captureClipboard(text: String, source: String) {
+        if (text.isEmpty() || _clipboardKillSwitch.value) return
+        val next = listOf(ClipboardItem(System.nanoTime(), text, source, System.currentTimeMillis())) + _clipboardHistory.value.take(9)
+        _clipboardHistory.value = next
+    }
+
+    fun removeClipboardItem(id: Long) {
+        _clipboardHistory.value = _clipboardHistory.value.filterNot { it.id == id }
+    }
+
+    fun clearClipboardHistory() {
+        _clipboardHistory.value = emptyList()
+    }
+
+    fun setClipboardKillSwitch(paused: Boolean) {
+        _clipboardKillSwitch.value = paused
+    }
+
+    fun setActiveRemoteDesktop(protocol: String, localPort: Int, remotePort: Int) {
+        lastRemoteActivityMs = System.currentTimeMillis()
+        _activeRemoteDesktop.value = Triple(protocol, localPort, remotePort)
+    }
+
+    fun clearActiveRemoteDesktop() {
+        _activeRemoteDesktop.value = null
+        closeRdpTunnel()
+    }
+
+    fun loadRetentionAndLegalMeta() {
+        viewModelScope.launch {
+            runCatching {
+                val (code, json) = apiCall("GET", "/v1/account/retention")
+                if (code in 200..299) {
+                    json.getAsJsonObject("user")?.let { applyUserMetaJson(it) }
+                    json.get("retentionRequestsRemaining")?.takeUnless { it.isJsonNull }?.asInt?.let {
+                        _retentionRequestsRemaining.value = it
+                    }
+                }
+            }
+            runCatching {
+                val (code, json) = rawApiCall("GET", "/v1/legal/meta", null, null)
+                if (code in 200..299) {
+                    val ver = json.get("legalVersion")?.asString ?: return@runCatching
+                    val accepted = _acceptedLegalVersion.value ?: preferences.value.acceptedLegalVersion
+                    if (accepted != ver) {
+                        val bullets = json.getAsJsonArray("summaryBullets")?.map { it.asString } ?: emptyList()
+                        val urls = json.getAsJsonObject("urls")
+                        _pendingLegalMeta.value = LegalMetaInfo(
+                            legalVersion = ver,
+                            updatedAt = json.get("updatedAt")?.asString.orEmpty(),
+                            summaryBullets = bullets,
+                            privacyUrl = urls?.get("privacy")?.asString ?: "https://easyssh.pranavakshit.in/privacy",
+                            eulaUrl = urls?.get("eula")?.asString ?: "https://easyssh.pranavakshit.in/eula",
+                            tncUrl = urls?.get("tnc")?.asString ?: "https://easyssh.pranavakshit.in/tnc",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyUserMetaJson(u: JsonObject) {
+        u.get("selfCancelAllowed")?.takeUnless { it.isJsonNull }?.asBoolean?.let { _selfCancelAllowed.value = it }
+        u.get("isOwner")?.takeUnless { it.isJsonNull }?.asBoolean?.let { _isOwner.value = it }
+        u.get("neverDeleteApproved")?.takeUnless { it.isJsonNull }?.asBoolean?.let { _neverDeleteApproved.value = it }
+        val daysEl = u.get("inactivityDeleteDays")
+        _inactivityDeleteDays.value = if (daysEl == null || daysEl.isJsonNull) null else runCatching { daysEl.asInt }.getOrNull()
+        _lastActivityAt.value = u.get("lastActivityAt")?.takeUnless { it.isJsonNull }?.asString
+        _acceptedLegalVersion.value = u.get("acceptedLegalVersion")?.takeUnless { it.isJsonNull }?.asString
+    }
+
+    fun acknowledgePendingLegal() {
+        val meta = _pendingLegalMeta.value ?: return
+        _legalAckBusy.value = true
+        viewModelScope.launch {
+            runCatching {
+                if (_accessToken.value != null) {
+                    apiCall("POST", "/v1/legal/acknowledge", authGson.toJson(mapOf("version" to meta.legalVersion)))
+                }
+                _acceptedLegalVersion.value = meta.legalVersion
+                updatePreferences(preferences.value.copy(acceptedLegalVersion = meta.legalVersion))
+                _pendingLegalMeta.value = null
+            }
+            _legalAckBusy.value = false
+        }
+    }
+
+    fun updateInactivityDays(days: Int?) {
+        viewModelScope.launch {
+            val body = authGson.toJson(mapOf("inactivityDeleteDays" to days))
+            val (code, json) = apiCall("PUT", "/v1/account/retention", body)
+            if (code in 200..299) {
+                json.getAsJsonObject("user")?.let { applyUserMetaJson(it) }
+                _authMessage.value = if (days == null) "Updated to Never delete." else "Inactivity auto-delete set to $days days."
+            } else {
+                _authMessage.value = json.get("error")?.asString ?: "Could not update retention."
+            }
+        }
+    }
+
+    fun submitRetentionRequest(kind: String, targetDays: Int? = null, note: String = "") {
+        viewModelScope.launch {
+            val payload = mutableMapOf<String, Any?>("kind" to kind, "note" to note.trim())
+            if (targetDays != null) payload["targetDays"] = targetDays
+            val (code, json) = apiCall("POST", "/v1/account/retention/request", authGson.toJson(payload))
+            if (code in 200..299) {
+                json.get("retentionRequestsRemaining")?.takeUnless { it.isJsonNull }?.asInt?.let {
+                    _retentionRequestsRemaining.value = it
+                }
+                _authMessage.value = if (json.get("autoApprovedOwner")?.asBoolean == true) {
+                    "Updated immediately for owner account."
+                } else {
+                    "Request submitted for review."
+                }
+                loadRetentionAndLegalMeta()
+            } else {
+                _authMessage.value = json.get("error")?.asString ?: "Request failed ($code)."
+            }
+        }
+    }
+
+    suspend fun verifyAppLockPassword(password: String): String? {
+        val mail = _signedInEmail.value ?: return "No signed-in account available."
+        val payload = authGson.toJson(mapOf("email" to mail, "password" to password, "deviceLabel" to "EasySSH Android Unlock"))
+        val (code, json) = rawApiCall("POST", "/v1/auth/login", payload, null)
+        return if (code in 200..299) {
+            applyAuthPayload(json)
+            null
+        } else {
+            json.get("error")?.asString ?: "Incorrect account password."
+        }
+    }
+
+    suspend fun fetchPasskeyUnlockOptions(): Pair<String, String>? {
+        val mail = _signedInEmail.value
+        val body = if (!mail.isNullOrBlank()) authGson.toJson(mapOf("email" to mail)) else "{}"
+        val (code, json) = rawApiCall("POST", "/v1/auth/passkey/unlock/options", body, _accessToken.value)
+        if (code !in 200..299) return null
+        val chId = json.get("challengeId")?.asString ?: return null
+        val pkJson = json.getAsJsonObject("publicKey")?.toString() ?: return null
+        return chId to pkJson
+    }
+
+    suspend fun verifyPasskeyUnlockResponse(challengeId: String, responseJson: String): String? {
+        val obj = runCatching { authGson.fromJson(responseJson, JsonObject::class.java) }.getOrNull() ?: return "Invalid passkey response."
+        val resp = obj.getAsJsonObject("response") ?: return "Missing assertion response."
+        val payload = authGson.toJson(
+            mapOf(
+                "challengeId" to challengeId,
+                "credentialId" to obj.get("id")?.asString.orEmpty(),
+                "clientDataJson" to resp.get("clientDataJSON")?.asString.orEmpty(),
+                "authenticatorData" to resp.get("authenticatorData")?.asString.orEmpty(),
+                "signature" to resp.get("signature")?.asString.orEmpty(),
+                "deviceLabel" to "EasySSH Android Passkey",
+            ),
+        )
+        val (code, json) = rawApiCall("POST", "/v1/auth/passkey/unlock/verify", payload, null)
+        return if (code in 200..299) {
+            applyAuthPayload(json)
+            null
+        } else {
+            json.get("error")?.asString ?: "Passkey verification failed."
+        }
+    }
+
+    fun addCustomEnvTag(name: String, colorId: String): String? {
+        val norm = EnvTags.normalizeCustomName(name)
+        if (!EnvTags.isValidCustomName(norm)) return "1–24 chars (letters, numbers, spaces, _, -); reserved names blocked."
+        val current = preferences.value.customEnvTags
+        if (current.size >= EnvTags.MAX_CUSTOM) return "All ${EnvTags.MAX_CUSTOM} unique custom color slots are in use."
+        if (current.any { it.name.equals(norm, ignoreCase = true) }) return "Tag already exists."
+        val color = CustomTagColor.fromId(colorId).id
+        if (current.any { CustomTagColor.fromId(it.color).id == color }) return "Color swatch is already used by another tag."
+        updatePreferences(preferences.value.copy(customEnvTags = current + CustomEnvTag(norm, color)))
+        touchLocalSyncChange()
+        return null
+    }
+
+    fun deleteCustomEnvTag(name: String): Int {
+        val norm = EnvTags.normalizeCustomName(name)
+        val next = preferences.value.customEnvTags.filterNot { it.name.equals(norm, ignoreCase = true) }
+        updatePreferences(preferences.value.copy(customEnvTags = next))
+        val moved = profileManager.reassignTagToNone(norm)
+        touchLocalSyncChange()
+        return moved
+    }
+
+    fun hostCountsByTag(): Map<String, Int> {
+        val map = HashMap<String, Int>()
+        profiles.value.forEach { p ->
+            val key = EnvTags.normalizeTag(p.envTag)
+            map[key] = (map[key] ?: 0) + 1
+        }
+        return map
     }
 
     fun flushLocalSync() {
@@ -542,6 +839,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _totpEnabled.value = totp
             _deletionRequestedAt.value = delReq
             _deletionScheduledAt.value = delSched
+            u?.let { applyUserMetaJson(it) }
             _offlineMode.value = false
             if (!setVaultPasswordFrom.isNullOrEmpty()) {
                 _vaultPass.value = setVaultPasswordFrom
@@ -891,7 +1189,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val reqAt = json.get("deletionRequestedAt")?.takeUnless { it.isJsonNull }?.asString
                     ?: CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis())
                 val schedAt = json.get("deletionScheduledAt")?.takeUnless { it.isJsonNull }?.asString
-                    ?: CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis() + 30L * 86_400_000L)
+                    ?: CrossPlatformVaultCrypto.formatUtcIso(System.currentTimeMillis() + 180L * 86_400_000L)
                 authStore.saveSyncSecret(null)
                 authStore.clearTrusted2faOnly()
                 _signedInEmail.value?.let {
@@ -899,10 +1197,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _deletionRequestedAt.value = reqAt
                 _deletionScheduledAt.value = schedAt
+                _selfCancelAllowed.value = true
                 _vaultPass.value = ""
                 _syncStage.value = AndroidSyncStage.IDLE
                 _syncConflict.value = null
-                _authMessage.value = "Account scheduled for deletion in 30 days."
+                _authMessage.value = "Account deletion scheduled (Days 0–30 self-cancel, Days 31–180 archive, Day 181 wipe)."
             }
         }
     }
@@ -942,11 +1241,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         keyPath: String = "",
         passphrase: String? = null,
         group: String = "",
-        envTag: EnvTag = EnvTag.DEV,
+        envTag: String = "none",
         notes: String = "",
         jumpHostId: String? = null,
         useSudoForOps: Boolean = false,
         macAddress: String? = null,
+        remoteDesktop: RemoteDesktopPrefs = RemoteDesktopPrefs(),
     ) {
         profileManager.addProfile(
             ConnectionProfile(
@@ -960,11 +1260,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 keyFilePath = keyPath,
                 encryptedPassphrase = CryptoManager.encrypt(passphrase),
                 group = group,
-                envTag = envTag,
+                envTag = EnvTags.normalizeTag(envTag),
                 notes = notes,
                 jumpHostId = jumpHostId,
                 useSudoForOps = useSudoForOps,
                 macAddress = macAddress,
+                remoteDesktop = remoteDesktop,
             )
         )
         touchLocalSyncChange()
@@ -1298,9 +1599,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun openRdpTunnel(): Int {
+    suspend fun openRdpTunnel(remotePort: Int = 3389): Int {
         _rdpTunnel.value?.let { (_, port) -> return port }
-        val (id, port) = sshService.startLocalForward("127.0.0.1", 0, "127.0.0.1", 3389)
+        val (id, port) = sshService.startLocalForward("127.0.0.1", 0, "127.0.0.1", remotePort)
         _rdpTunnel.value = id to port
         return port
     }
@@ -1356,6 +1657,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _reconnectNextInSecs.value = null
         _reconnectExhausted.value = false
         _rdpTunnel.value = null
+        _activeRemoteDesktop.value = null
+        _clipboardHistory.value = emptyList()
+        _remoteIdleWarnSecs.value = null
         _filesLoading.value = false
         sshService.disconnect()
         SessionHub.clear()
@@ -1406,7 +1710,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "username" to p.username,
                 "authMethod" to if (p.authMethod == AuthMethod.PASSWORD) "password" else "private_key",
                 "group" to p.group,
-                "envTag" to p.envTag.name.lowercase(),
+                "envTag" to EnvTags.normalizeTag(p.envTag),
                 "notes" to p.notes,
                 "jumpHostId" to p.jumpHostId,
                 "useSudoForOps" to p.useSudoForOps,
@@ -1454,6 +1758,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "profiles" to profilesOut,
                 "secrets" to secrets,
                 "keys" to keysOut,
+                "preferences" to mapOf(
+                    "customEnvTags" to preferences.value.customEnvTags.map {
+                        mapOf("name" to it.name, "color" to it.color)
+                    },
+                ),
             )
         )
     }
@@ -1471,11 +1780,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val pwd = sec?.get("password")?.takeUnless { it.isJsonNull }?.asString
             val pass = sec?.get("passphrase")?.takeUnless { it.isJsonNull }?.asString
             val auth = if (o.get("authMethod")?.asString == "password") AuthMethod.PASSWORD else AuthMethod.PRIVATE_KEY
-            val env = when (o.get("envTag")?.asString?.lowercase()) {
-                "prod" -> EnvTag.PROD
-                "staging" -> EnvTag.STAGING
-                else -> EnvTag.DEV
-            }
+            val env = EnvTags.normalizeTag(o.get("envTag")?.takeUnless { it.isJsonNull }?.asString)
             val delAtMs = CrossPlatformVaultCrypto.parseUtcIsoMillis(o.get("deletedAt")?.takeUnless { it.isJsonNull }?.asString) ?: 0L
             val updMs = CrossPlatformVaultCrypto.parseUtcIsoMillis(o.get("updatedAt")?.takeUnless { it.isJsonNull }?.asString) ?: System.currentTimeMillis()
             val lastMs = CrossPlatformVaultCrypto.parseUtcIsoMillis(o.get("lastConnected")?.takeUnless { it.isJsonNull }?.asString) ?: 0L

@@ -22,7 +22,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import `in`.pranavakshit.easyssh.data.EnvTag
+import `in`.pranavakshit.easyssh.data.EnvTags
 import `in`.pranavakshit.easyssh.ops.*
 import `in`.pranavakshit.easyssh.ui.MainViewModel
 import `in`.pranavakshit.easyssh.ui.components.SkeletonBox
@@ -828,7 +828,7 @@ fun MonitorScreen(viewModel: MainViewModel) {
 
     // Signal confirmation dialog with PROD hostname gate (matching Desktop/Web parity!)
     killTarget?.let { (proc, sig) ->
-        val isProd = activeProfile?.envTag == EnvTag.PROD
+        val isProd = EnvTags.isProd(activeProfile?.envTag)
         val allowed = !isProd || killConfirm == activeProfile?.host
         AlertDialog(
             onDismissRequest = { killTarget = null },

@@ -17,9 +17,15 @@ data class AppPreferences(
     val monitorIntervalSecs: Int = 2,
     val sftpPollSecs: Int = 3,
     val clipboardClearSecs: Int = 30,
-    val syncServerUrl: String = "https://easyssh.pranavakshit.in",
+    val syncServerUrl: String = "https://api.pranavakshit.in/easyssh",
     val biometricLockEnabled: Boolean = false,
+    val appLockTimeoutSecs: Int = 0,
+    val autoDisconnectMins: Int = 0,
     val flagSecureEnabled: Boolean = true,
+    val customEnvTags: List<CustomEnvTag> = emptyList(),
+    val remoteDesktopDefaults: RemoteDesktopPrefs = RemoteDesktopPrefs(),
+    val acceptedLegalVersion: String? = null,
+    val keepScreenAwakeTerminal: Boolean = false,
 )
 
 class PreferencesManager(context: Context) {
@@ -31,7 +37,12 @@ class PreferencesManager(context: Context) {
 
     private fun load(): AppPreferences {
         val raw = prefs.getString("app_prefs", null) ?: return AppPreferences()
-        return runCatching { gson.fromJson(raw, AppPreferences::class.java) }.getOrNull() ?: AppPreferences()
+        val parsed = runCatching { gson.fromJson(raw, AppPreferences::class.java) }.getOrNull() ?: return AppPreferences()
+        return parsed.copy(
+            syncServerUrl = parsed.syncServerUrl.ifBlank { "https://api.pranavakshit.in/easyssh" },
+            customEnvTags = parsed.customEnvTags ?: emptyList(),
+            remoteDesktopDefaults = parsed.remoteDesktopDefaults ?: RemoteDesktopPrefs(),
+        )
     }
 
     fun update(next: AppPreferences) {

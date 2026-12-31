@@ -14,10 +14,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import `in`.pranavakshit.easyssh.data.EnvTag
+import `in`.pranavakshit.easyssh.data.EnvTags
 import `in`.pranavakshit.easyssh.ops.OpsParsers
 import `in`.pranavakshit.easyssh.ui.MainViewModel
 import `in`.pranavakshit.easyssh.ui.components.SkeletonBox
+import `in`.pranavakshit.easyssh.ui.components.easySshFocusRing
 import `in`.pranavakshit.easyssh.ui.theme.LocalEasySSHColors
 import `in`.pranavakshit.easyssh.ui.theme.MonoFontFamily
 import kotlinx.coroutines.launch
@@ -126,23 +127,60 @@ fun OpsExtrasScreen(viewModel: MainViewModel, onOpenTerminal: () -> Unit) {
                             }) { Text("Restart") }
                         }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(onClick = { showInstallPreview = true }) { Text("Preview Install") }
                             Button(
+                                enabled = !rdpConnecting,
+                                modifier = Modifier.easySshFocusRing(RoundedCornerShape(10.dp)),
+                                onClick = {
+                                    rdpConnecting = true
+                                    scope.launch {
+                                        runCatching {
+                                            val rawProbe = viewModel.sshService.execCommand(OpsParsers.REMOTE_DESKTOP_PROBE_SCRIPT, 12)
+                                            val probe = OpsParsers.parseRemoteDesktopProbe(rawProbe)
+                                            if (probe.protocol == "unsupported") error(probe.message)
+                                            if (!probe.ready) {
+                                                xrdpStatus = "Installing / repairing ${probe.distro.ifBlank { probe.osFamily }} Remote Desktop…"
+                                                val setupScript = OpsParsers.buildRemoteDesktopSetupScript(probe.osFamily)
+                                                val out = viewModel.sshService.execCommand(setupScript, 180)
+                                                if (probe.needsSudoPassword && out.contains("password is required", ignoreCase = true)) {
+                                                    viewModel.sendTerminalCommand(setupScript)
+                                                    onOpenTerminal()
+                                                    error("sudo password required — finish setup in Terminal, then tap Open Remote Desktop again.")
+                                                }
+                                            }
+                                            val wantProto = when (activeProfile?.remoteDesktop?.protocol) {
+                                                "vnc" -> "vnc"
+                                                "rdp" -> "rdp"
+                                                else -> probe.protocol
+                                            }
+                                            val rPort = if (wantProto == "vnc") 5900 else 3389
+                                            val localPort = viewModel.openRdpTunnel(rPort)
+                                            viewModel.setActiveRemoteDesktop(wantProto, localPort, rPort)
+                                            xrdpStatus = "LIVE ${wantProto.uppercase()} on 127.0.0.1:$localPort -> :$rPort"
+                                        }.onFailure { err ->
+                                            xrdpStatus = err.message ?: "Remote Desktop failed"
+                                            snackbar.showSnackbar(xrdpStatus)
+                                        }
+                                        rdpConnecting = false
+                                    }
+                                },
+                            ) { Text(if (rdpConnecting) "Preparing…" else "Open Remote Desktop") }
+                            OutlinedButton(onClick = { showInstallPreview = true }) { Text("Preview / Setup") }
+                            OutlinedButton(
                                 enabled = !rdpConnecting,
                                 onClick = {
                                     rdpConnecting = true
                                     scope.launch {
-                                        runCatching { viewModel.openRdpTunnel() }
+                                        runCatching { viewModel.openRdpTunnel(3389) }
                                             .onSuccess { localPort ->
                                                 val user = Uri.encode(activeProfile?.username ?: "ubuntu")
                                                 val uri = Uri.parse("rdp://full%20address=s:127.0.0.1:$localPort&username=s:$user")
                                                 val intent = Intent(Intent.ACTION_VIEW, uri)
                                                 runCatching { context.startActivity(intent) }
                                                     .onSuccess {
-                                                        snackbar.showSnackbar("SSH tunnel active on 127.0.0.1:$localPort — opening RDP app.")
+                                                        snackbar.showSnackbar("SSH tunnel active on 127.0.0.1:$localPort — opening external RDP app.")
                                                     }
                                                     .onFailure {
-                                                        snackbar.showSnackbar("Tunnel ready on 127.0.0.1:$localPort — install Microsoft Windows App / aFreeRDP to handle rdp:// links.")
+                                                        snackbar.showSnackbar("Tunnel ready on 127.0.0.1:$localPort — use built-in viewer or install an RDP client.")
                                                     }
                                             }
                                             .onFailure { err ->
@@ -151,7 +189,7 @@ fun OpsExtrasScreen(viewModel: MainViewModel, onOpenTerminal: () -> Unit) {
                                         rdpConnecting = false
                                     }
                                 },
-                            ) { Text(if (rdpConnecting) "Tunneling…" else "Open RDP App (Tunneled)") }
+                            ) { Text("External RDP") }
                             if (rdpTunnel != null) {
                                 OutlinedButton(onClick = { viewModel.closeRdpTunnel() }) {
                                     Text("Stop Tunnel")
@@ -235,7 +273,7 @@ fun OpsExtrasScreen(viewModel: MainViewModel, onOpenTerminal: () -> Unit) {
     }
 
     powerAction?.let { act ->
-        val needTyped = activeProfile?.envTag == EnvTag.PROD
+        val needTyped = EnvTags.isProd(activeProfile?.envTag)
         val allowed = !needTyped || powerConfirm == activeProfile?.host
         AlertDialog(
             onDismissRequest = { powerAction = null },

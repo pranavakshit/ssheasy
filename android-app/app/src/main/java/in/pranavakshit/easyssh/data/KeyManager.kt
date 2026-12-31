@@ -46,8 +46,8 @@ class KeyManager(private val context: Context) {
 
     private fun pruneExpired(list: List<StoredKeyRecord>): List<StoredKeyRecord> {
         val now = System.currentTimeMillis()
-        val purgeAfterMs = 30L * 86_400_000L
-        val dropAfterMs = 60L * 86_400_000L
+        val purgeAfterMs = 180L * 86_400_000L // Days 0–30 Recycle Bin, Days 31–180 Extended Archive, Day 181 purge
+        val dropAfterMs = 210L * 86_400_000L
         return list.mapNotNull { k ->
             if (!k.deleted) return@mapNotNull k
             val ts = if (k.deletedAt > 0L) k.deletedAt else k.updatedAt

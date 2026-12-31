@@ -9,9 +9,13 @@ import androidx.car.app.model.MessageTemplate
 import androidx.car.app.model.Pane
 import androidx.car.app.model.PaneTemplate
 import androidx.car.app.model.Row
+import androidx.car.app.model.Tab
+import androidx.car.app.model.TabContents
+import androidx.car.app.model.TabTemplate
 import androidx.car.app.model.Template
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import `in`.pranavakshit.easyssh.data.EnvTags
 import `in`.pranavakshit.easyssh.services.SessionHub
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,19 +37,22 @@ private fun fmtAutoBytes(bytes: Long): String {
     return String.format("%.1f %s", n, units[i])
 }
 
-private fun fmtAgo(epochMs: Long): String {
-    if (epochMs <= 0L) return "Waiting for first poll..."
-    val secs = ((System.currentTimeMillis() - epochMs) / 1000L).coerceAtLeast(0L)
-    return if (secs < 60) "Updated ${secs}s ago" else "Updated ${secs / 60}m ago"
+private fun formatProfileTitle(name: String, envTag: String?): String {
+    val badge = EnvTags.displayOrNull(envTag)
+    return if (badge != null) "$name ($badge)" else name
 }
 
 /**
- * Page 1: Read-only hub dashboard showing live status summary and
- * navigable rows into Overview, Storage, Containers, and Services & Security.
+ * Android Auto strictly read-only Monitor & Containers screen.
+ * - Disconnected: displays clean connect-from-phone message (zero connect/shell controls).
+ * - App Lock ON & locked: prompts to unlock EasySSH on phone.
+ * - Connected: shows ONLY Monitor and Containers tabs (TabTemplate on Car API 6+,
+ *   falling back cleanly to a 2-row ListTemplate on Car API 1–5).
  */
 class AutoDashboardScreen(carContext: CarContext) : Screen(carContext) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var pollJob: Job? = null
+    private var activeTabId: String = "monitor"
 
     init {
         lifecycle.addObserver(object : DefaultLifecycleObserver {
@@ -67,7 +74,7 @@ class AutoDashboardScreen(carContext: CarContext) : Screen(carContext) {
         pollJob?.cancel()
         pollJob = scope.launch {
             while (true) {
-                if (SessionHub.isConnected.value) {
+                if (SessionHub.isConnected.value && !SessionHub.isAppLocked.value) {
                     SessionHub.refreshReadOnlyStats()
                 }
                 invalidate()
@@ -76,19 +83,85 @@ class AutoDashboardScreen(carContext: CarContext) : Screen(carContext) {
         }
     }
 
-    private fun triggerRefresh() {
-        scope.launch {
-            SessionHub.refreshReadOnlyStats()
-            invalidate()
+    private fun buildMonitorListTemplate(title: String): ListTemplate {
+        val stats = SessionHub.autoStats.value
+        val rtt = SessionHub.rttMs.value
+        val memPct = if (stats.memTotalBytes > 0) (stats.memUsedBytes * 100f / stats.memTotalBytes) else 0f
+        val rootDisk = stats.disks.firstOrNull { it.mount == "/" } ?: stats.disks.firstOrNull()
+
+        val list = ItemList.Builder()
+            .addItem(
+                Row.Builder()
+                    .setTitle(String.format("CPU %.1f%% · RAM %.0f%%", stats.cpuPct, memPct))
+                    .addText("Load ${stats.loadAvg.ifEmpty { "—" }} · RTT ${rtt?.let { "${it} ms" } ?: "—"}")
+                    .build(),
+            )
+            .addItem(
+                Row.Builder()
+                    .setTitle("Memory")
+                    .addText("${fmtAutoBytes(stats.memUsedBytes)} / ${fmtAutoBytes(stats.memTotalBytes)}")
+                    .build(),
+            )
+            .addItem(
+                Row.Builder()
+                    .setTitle("System & Uptime")
+                    .addText("${stats.osName.ifEmpty { "Linux" }} · ${stats.uptime.ifEmpty { "—" }}")
+                    .build(),
+            )
+            .addItem(
+                Row.Builder()
+                    .setTitle("Root Disk")
+                    .addText(
+                        rootDisk?.let { "${it.mount}: ${it.pct.toInt()}% (${fmtAutoBytes(it.used)} / ${fmtAutoBytes(it.total)})" }
+                            ?: "No disk metrics yet",
+                    )
+                    .build(),
+            )
+            .addItem(
+                Row.Builder()
+                    .setTitle("Services & Security")
+                    .addText("Failed: ${stats.failedUnits.size} · UFW: ${stats.posture.ufw} · fail2ban: ${stats.posture.fail2ban}")
+                    .build(),
+            )
+            .build()
+
+        return ListTemplate.Builder()
+            .setTitle(title)
+            .setSingleList(list)
+            .build()
+    }
+
+    private fun buildContainersListTemplate(title: String): ListTemplate {
+        val stats = SessionHub.autoStats.value
+        val items = stats.containers.take(6)
+        val list = ItemList.Builder()
+        if (items.isEmpty()) {
+            list.addItem(
+                Row.Builder()
+                    .setTitle(if (stats.containerRuntime == "none") "No Docker / Podman detected" else "No containers found")
+                    .addText("Read-only view")
+                    .build(),
+            )
+        } else {
+            items.forEach { c ->
+                list.addItem(
+                    Row.Builder()
+                        .setTitle("${c.name} · ${c.state.uppercase()}")
+                        .addText("${c.image} · ${c.status}")
+                        .build(),
+                )
+            }
         }
+        return ListTemplate.Builder()
+            .setTitle(title)
+            .setSingleList(list.build())
+            .build()
     }
 
     override fun onGetTemplate(): Template {
-        val connected = SessionHub.isConnected.value
-        val profile = SessionHub.activeProfile.value
-        if (!connected || profile == null) {
-            return MessageTemplate.Builder("Open EasySSH on your phone to connect to a server. Read-only statistics will appear here automatically.")
-                .setTitle("EasySSH Monitor")
+        if (SessionHub.isAppLocked.value) {
+            return MessageTemplate.Builder("Unlock EasySSH on your phone to view Monitor and Containers.")
+                .setTitle("EasySSH Locked")
                 .setHeaderAction(Action.APP_ICON)
                 .addAction(
                     Action.Builder()
@@ -99,143 +172,130 @@ class AutoDashboardScreen(carContext: CarContext) : Screen(carContext) {
                 .build()
         }
 
-        val stats = SessionHub.autoStats.value
-        val memPct = if (stats.memTotalBytes > 0) (stats.memUsedBytes * 100f / stats.memTotalBytes) else 0f
-        val rootDisk = stats.disks.firstOrNull { it.mount == "/" } ?: stats.disks.firstOrNull()
-        val runningCount = stats.containers.count { it.state == "running" }
-        val stoppedCount = stats.containers.size - runningCount
+        val connected = SessionHub.isConnected.value
+        val profile = SessionHub.activeProfile.value
+        if (!connected || profile == null) {
+            return MessageTemplate.Builder("Connect to a device from your mobile to view Monitor and Containers.")
+                .setTitle("EasySSH")
+                .setHeaderAction(Action.APP_ICON)
+                .addAction(
+                    Action.Builder()
+                        .setTitle("Check Again")
+                        .setOnClickListener { invalidate() }
+                        .build(),
+                )
+                .build()
+        }
 
-        val listBuilder = ItemList.Builder()
+        val title = formatProfileTitle(profile.name, profile.envTag)
+        val stats = SessionHub.autoStats.value
+        val runningCount = stats.containers.count { it.state == "running" }
+
+        // Car API Level 6+: native TabTemplate with ONLY Monitor & Containers tabs
+        if (carContext.carAppApiLevel >= 6) {
+            val contentTemplate = if (activeTabId == "containers") {
+                buildContainersListTemplate("$title · Containers")
+            } else {
+                buildMonitorListTemplate("$title · Monitor")
+            }
+            return TabTemplate.Builder(object : TabTemplate.TabCallback {
+                override fun onTabSelected(tabContentId: String) {
+                    activeTabId = tabContentId
+                    invalidate()
+                }
+            })
+                .setHeaderAction(Action.APP_ICON)
+                .setActiveTabContentId(activeTabId)
+                .addTab(
+                    Tab.Builder()
+                        .setContentId("monitor")
+                        .setTitle("Monitor")
+                        .setIcon(androidx.car.app.model.CarIcon.APP_ICON)
+                        .build(),
+                )
+                .addTab(
+                    Tab.Builder()
+                        .setContentId("containers")
+                        .setTitle("Containers")
+                        .setIcon(androidx.car.app.model.CarIcon.APP_ICON)
+                        .build(),
+                )
+                .setTabContents(TabContents.Builder(contentTemplate).build())
+                .build()
+        }
+
+        // Car API 1–5 fallback: strictly 2 rows (Monitor & Containers only)
+        val list = ItemList.Builder()
             .addItem(
                 Row.Builder()
-                    .setTitle("Overview · CPU & Memory")
+                    .setTitle("Monitor")
                     .addText(
-                        if (stats.lastUpdatedMs == 0L) "Collecting metrics..."
-                        else String.format("CPU %.1f%% · RAM %.0f%% · Load %s", stats.cpuPct, memPct, stats.loadAvg.ifEmpty { "—" }),
+                        if (stats.lastUpdatedMs == 0L) "Collecting metrics…"
+                        else String.format("CPU %.1f%% · Load %s", stats.cpuPct, stats.loadAvg.ifEmpty { "—" }),
                     )
                     .setBrowsable(true)
-                    .setOnClickListener { screenManager.push(AutoOverviewScreen(carContext)) }
+                    .setOnClickListener { screenManager.push(AutoMonitorDetailScreen(carContext)) }
                     .build(),
             )
             .addItem(
                 Row.Builder()
-                    .setTitle("Storage Mounts (${stats.disks.size})")
-                    .addText(
-                        rootDisk?.let { "${it.mount}: ${it.pct.toInt()}% used (${fmtAutoBytes(it.used)} / ${fmtAutoBytes(it.total)})" }
-                            ?: "No disk metrics yet",
-                    )
-                    .setBrowsable(true)
-                    .setOnClickListener { screenManager.push(AutoStorageScreen(carContext)) }
-                    .build(),
-            )
-            .addItem(
-                Row.Builder()
-                    .setTitle("Containers (${stats.containerRuntime})")
+                    .setTitle("Containers")
                     .addText(
                         if (stats.containerRuntime == "none") "No docker/podman detected"
-                        else "$runningCount running · $stoppedCount stopped/other",
+                        else "$runningCount running · ${stats.containers.size - runningCount} other",
                     )
                     .setBrowsable(true)
                     .setOnClickListener { screenManager.push(AutoContainersScreen(carContext)) }
                     .build(),
             )
-            .addItem(
-                Row.Builder()
-                    .setTitle("Services & Security Posture")
-                    .addText("Failed units: ${stats.failedUnits.size} · UFW: ${stats.posture.ufw} · fail2ban: ${stats.posture.fail2ban}")
-                    .setBrowsable(true)
-                    .setOnClickListener { screenManager.push(AutoSecurityScreen(carContext)) }
-                    .build(),
-            )
+            .build()
 
         return ListTemplate.Builder()
-            .setTitle("${profile.name} (${profile.envTag.name}) · Read-Only")
+            .setTitle(title)
             .setHeaderAction(Action.APP_ICON)
-            .setSingleList(listBuilder.build())
-            .setActionStrip(
-                androidx.car.app.model.ActionStrip.Builder()
-                    .addAction(
-                        Action.Builder()
-                            .setTitle("Refresh")
-                            .setOnClickListener { triggerRefresh() }
-                            .build(),
-                    )
-                    .build(),
-            )
+            .setSingleList(list)
             .build()
     }
 }
 
-/** Page 2: Read-only OS, uptime, CPU, load, memory, and latency pane. */
-class AutoOverviewScreen(carContext: CarContext) : Screen(carContext) {
+class AutoMonitorDetailScreen(carContext: CarContext) : Screen(carContext) {
     override fun onGetTemplate(): Template {
         val profile = SessionHub.activeProfile.value
         val stats = SessionHub.autoStats.value
         val rtt = SessionHub.rttMs.value
         val memPct = if (stats.memTotalBytes > 0) (stats.memUsedBytes * 100f / stats.memTotalBytes) else 0f
+        val rootDisk = stats.disks.firstOrNull { it.mount == "/" } ?: stats.disks.firstOrNull()
 
         val pane = Pane.Builder()
             .addRow(
                 Row.Builder()
+                    .setTitle(String.format("CPU %.1f%% · RAM %.0f%%", stats.cpuPct, memPct))
+                    .addText("Load ${stats.loadAvg.ifEmpty { "—" }} · RTT ${rtt?.let { "${it} ms" } ?: "—"}")
+                    .build(),
+            )
+            .addRow(
+                Row.Builder()
                     .setTitle(stats.osName.ifEmpty { profile?.host ?: "Server" })
-                    .addText("Kernel ${stats.kernel.ifEmpty { "—" }} · ${stats.uptime.ifEmpty { "—" }}")
+                    .addText("${stats.uptime.ifEmpty { "—" }} · ${fmtAutoBytes(stats.memUsedBytes)} / ${fmtAutoBytes(stats.memTotalBytes)}")
                     .build(),
             )
             .addRow(
                 Row.Builder()
-                    .setTitle(String.format("CPU %.1f%% · Load %s", stats.cpuPct, stats.loadAvg.ifEmpty { "—" }))
-                    .addText("RTT: ${rtt?.let { "${it} ms" } ?: "—"} · ${fmtAgo(stats.lastUpdatedMs)}")
-                    .build(),
-            )
-            .addRow(
-                Row.Builder()
-                    .setTitle(String.format("Memory %.0f%% used", memPct))
-                    .addText("${fmtAutoBytes(stats.memUsedBytes)} / ${fmtAutoBytes(stats.memTotalBytes)}")
-                    .build(),
-            )
-            .addAction(
-                Action.Builder()
-                    .setTitle("Back")
-                    .setOnClickListener { screenManager.pop() }
+                    .setTitle("Root Disk & Security")
+                    .addText(
+                        "${rootDisk?.let { "${it.pct.toInt()}%" } ?: "—"} used · Failed units: ${stats.failedUnits.size} · UFW: ${stats.posture.ufw}",
+                    )
                     .build(),
             )
             .build()
 
         return PaneTemplate.Builder(pane)
-            .setTitle("Overview · Read-Only")
+            .setTitle("Monitor · Read-Only")
             .setHeaderAction(Action.BACK)
             .build()
     }
 }
 
-/** Page 3: Read-only mounted disk partitions (capped to 6 rows for car template compliance). */
-class AutoStorageScreen(carContext: CarContext) : Screen(carContext) {
-    override fun onGetTemplate(): Template {
-        val disks = SessionHub.autoStats.value.disks.take(6)
-        if (disks.isEmpty()) {
-            return MessageTemplate.Builder("No disk mount data collected yet.")
-                .setTitle("Storage Mounts")
-                .setHeaderAction(Action.BACK)
-                .build()
-        }
-        val list = ItemList.Builder()
-        disks.forEach { d ->
-            list.addItem(
-                Row.Builder()
-                    .setTitle("${d.mount} (${d.pct.toInt()}% used)")
-                    .addText("${fmtAutoBytes(d.used)} / ${fmtAutoBytes(d.total)} · ${d.fs}")
-                    .build(),
-            )
-        }
-        return ListTemplate.Builder()
-            .setTitle("Storage · Read-Only")
-            .setHeaderAction(Action.BACK)
-            .setSingleList(list.build())
-            .build()
-    }
-}
-
-/** Page 4: Read-only Docker/Podman container status list (zero mutating buttons while driving). */
 class AutoContainersScreen(carContext: CarContext) : Screen(carContext) {
     override fun onGetTemplate(): Template {
         val stats = SessionHub.autoStats.value
@@ -259,48 +319,7 @@ class AutoContainersScreen(carContext: CarContext) : Screen(carContext) {
             )
         }
         return ListTemplate.Builder()
-            .setTitle("Containers (${stats.containerRuntime}) · Read-Only")
-            .setHeaderAction(Action.BACK)
-            .setSingleList(list.build())
-            .build()
-    }
-}
-
-/** Page 5: Read-only systemd failed units + host security posture summary. */
-class AutoSecurityScreen(carContext: CarContext) : Screen(carContext) {
-    override fun onGetTemplate(): Template {
-        val stats = SessionHub.autoStats.value
-        val p = stats.posture
-        val list = ItemList.Builder()
-            .addItem(
-                Row.Builder()
-                    .setTitle("SSH Daemon Policy")
-                    .addText("Root login: ${p.permitRoot} · Password auth: ${p.passAuth}")
-                    .build(),
-            )
-            .addItem(
-                Row.Builder()
-                    .setTitle("Firewall & Intrusion Guard")
-                    .addText("UFW: ${p.ufw} · fail2ban: ${p.fail2ban}")
-                    .build(),
-            )
-            .addItem(
-                Row.Builder()
-                    .setTitle("Updates & Failed Logins")
-                    .addText("Security updates: ${p.updates} · Failed SSH logins: ${p.failedLogins}")
-                    .build(),
-            )
-            .addItem(
-                Row.Builder()
-                    .setTitle("Failed Systemd Units (${stats.failedUnits.size})")
-                    .addText(
-                        if (stats.failedUnits.isEmpty()) "All systemd services healthy"
-                        else stats.failedUnits.take(3).joinToString(", ") { it.unit },
-                    )
-                    .build(),
-            )
-        return ListTemplate.Builder()
-            .setTitle("Services & Security · Read-Only")
+            .setTitle("Containers · Read-Only")
             .setHeaderAction(Action.BACK)
             .setSingleList(list.build())
             .build()

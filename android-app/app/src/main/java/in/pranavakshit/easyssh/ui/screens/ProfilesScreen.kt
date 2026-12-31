@@ -20,34 +20,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import `in`.pranavakshit.easyssh.data.AuthMethod
 import `in`.pranavakshit.easyssh.data.ConnectionProfile
-import `in`.pranavakshit.easyssh.data.EnvTag
+import `in`.pranavakshit.easyssh.data.CustomEnvTag
+import `in`.pranavakshit.easyssh.data.EnvTags
 import `in`.pranavakshit.easyssh.data.HostKeyVerificationResult
 import `in`.pranavakshit.easyssh.services.HandshakeStep
 import `in`.pranavakshit.easyssh.services.StepState
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.components.EnvBadgeChip
+import `in`.pranavakshit.easyssh.ui.components.easySshFocusRing
 import `in`.pranavakshit.easyssh.ui.theme.LocalEasySSHColors
 import `in`.pranavakshit.easyssh.ui.theme.MonoFontFamily
 
 @Composable
-fun EnvTagBadge(tag: EnvTag) {
-    val extra = LocalEasySSHColors.current
-    val (label, tint) = when (tag) {
-        EnvTag.PROD -> "PROD" to extra.danger
-        EnvTag.STAGING -> "STAGING" to extra.warning
-        EnvTag.DEV -> "DEV" to extra.success
-    }
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = tint.copy(alpha = 0.14f),
-        border = BorderStroke(1.dp, tint.copy(alpha = 0.65f)),
-    ) {
-        Text(
-            text = label,
-            color = tint,
-            style = MaterialTheme.typography.labelSmall,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-        )
-    }
+fun EnvTagBadge(tag: String, customTags: List<CustomEnvTag> = emptyList()) {
+    EnvBadgeChip(tag = tag, customTags = customTags, showNone = false)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -62,6 +48,7 @@ fun ProfilesScreen(
     onRequestExit: () -> Unit = {},
 ) {
     val profiles by viewModel.profiles.collectAsState(initial = emptyList())
+    val prefs by viewModel.preferences.collectAsState()
     val recycleProfiles by viewModel.recycleProfiles.collectAsState()
     val recycleKeys by viewModel.recycleKeys.collectAsState()
     val isConnected by viewModel.isConnected.collectAsState()
@@ -222,6 +209,7 @@ fun ProfilesScreen(
                             border = BorderStroke(1.dp, extra.border),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .easySshFocusRing(RoundedCornerShape(12.dp))
                                 .clickable {
                                     if (isConnected && activeProfile?.id == profile.id) onReturnToTerminal()
                                     else onConnect(profile)
@@ -247,7 +235,7 @@ fun ProfilesScreen(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        EnvTagBadge(profile.envTag)
+                                        EnvTagBadge(profile.envTag, prefs.customEnvTags)
                                         if (activeProfile?.id == profile.id && !isConnected) {
                                             val pillColor = if (isReconnecting) extra.warning else extra.danger
                                             val pillText = if (isReconnecting) {
@@ -428,14 +416,14 @@ fun ProfilesScreen(
 
     // Delete Profile Dialog (PROD typed hostname gate)
     deleteTarget?.let { target ->
-        val needsConfirm = target.envTag == EnvTag.PROD
+        val needsConfirm = EnvTags.isProd(target.envTag)
         val allowed = !needsConfirm || deleteConfirmHost == target.host
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("Delete ${target.name}?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Moves this host to the Recycle Bin for 30 days (recoverable before permanent deletion).")
+                    Text("Moves this host to the Recycle Bin (Days 0–30) and Extended Archive (Days 31–180) before permanent purge on Day 181.")
                     if (needsConfirm) {
                         Box(
                             modifier = Modifier

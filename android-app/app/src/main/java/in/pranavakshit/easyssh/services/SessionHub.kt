@@ -37,6 +37,9 @@ object SessionHub {
     private val _isConnected = MutableStateFlow(false)
     val isConnected = _isConnected.asStateFlow()
 
+    private val _isAppLocked = MutableStateFlow(false)
+    val isAppLocked = _isAppLocked.asStateFlow()
+
     private val _activeProfile = MutableStateFlow<ConnectionProfile?>(null)
     val activeProfile = _activeProfile.asStateFlow()
 
@@ -49,6 +52,10 @@ object SessionHub {
     private var prevCpu: Pair<Long, Long> = 0L to 0L
     @Volatile
     private var polling = false
+
+    fun setAppLocked(locked: Boolean) {
+        _isAppLocked.value = locked
+    }
 
     fun setConnected(profile: ConnectionProfile, rttMs: Long?) {
         _activeProfile.value = profile

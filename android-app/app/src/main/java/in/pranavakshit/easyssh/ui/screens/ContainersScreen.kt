@@ -17,7 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import `in`.pranavakshit.easyssh.data.EnvTag
+import `in`.pranavakshit.easyssh.data.EnvTags
 import `in`.pranavakshit.easyssh.ops.ContainerRow
 import `in`.pranavakshit.easyssh.ops.OpsParsers
 import `in`.pranavakshit.easyssh.ui.MainViewModel
@@ -365,7 +365,7 @@ fun ContainersScreen(viewModel: MainViewModel, onOpenShell: () -> Unit) {
     }
 
     removeTarget?.let { c ->
-        val isProd = activeProfile?.envTag == EnvTag.PROD
+        val isProd = EnvTags.isProd(activeProfile?.envTag)
         val allowed = !isProd || removeConfirm == activeProfile?.host
         AlertDialog(
             onDismissRequest = { removeTarget = null },

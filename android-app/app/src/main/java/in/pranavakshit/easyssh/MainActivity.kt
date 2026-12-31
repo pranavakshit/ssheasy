@@ -1,15 +1,17 @@
 package `in`.pranavakshit.easyssh
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -41,9 +43,15 @@ import `in`.pranavakshit.easyssh.data.ConnectionProfile
 import `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto
 import `in`.pranavakshit.easyssh.ui.AndroidSyncStage
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.components.ClipboardHistoryDialog
+import `in`.pranavakshit.easyssh.ui.components.LegalUpdateDialog
 import `in`.pranavakshit.easyssh.ui.components.SkeletonBox
 import `in`.pranavakshit.easyssh.ui.components.SkeletonCard
+import `in`.pranavakshit.easyssh.ui.components.isTvDevice
+import `in`.pranavakshit.easyssh.ui.components.tvOverscanHorizontal
+import `in`.pranavakshit.easyssh.ui.components.tvOverscanVertical
 import `in`.pranavakshit.easyssh.ui.screens.AccountScreen
+import `in`.pranavakshit.easyssh.ui.screens.AppLockScreen
 import `in`.pranavakshit.easyssh.ui.screens.ContainersScreen
 import `in`.pranavakshit.easyssh.ui.screens.ExplorerScreen
 import `in`.pranavakshit.easyssh.ui.screens.KeysScreen
@@ -51,6 +59,7 @@ import `in`.pranavakshit.easyssh.ui.screens.MonitorScreen
 import `in`.pranavakshit.easyssh.ui.screens.OpsExtrasScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfileEditorScreen
 import `in`.pranavakshit.easyssh.ui.screens.ProfilesScreen
+import `in`.pranavakshit.easyssh.ui.screens.RemoteDesktopScreen
 import `in`.pranavakshit.easyssh.ui.screens.SettingsScreen
 import `in`.pranavakshit.easyssh.ui.screens.TerminalScreen
 import `in`.pranavakshit.easyssh.ui.theme.EasySSHTheme
@@ -62,7 +71,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val viewModel: MainViewModel by viewModels()
 
     private var pendingKeySelection: ((String) -> Unit)? = null
@@ -96,8 +105,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.onAppResumed()
+    }
+
     override fun onStop() {
         super.onStop()
+        viewModel.onAppBackgrounded()
         // Always flush local changes synchronously when backgrounded via Home or Recents
         // without hijacking Home/Recents navigation so KeepAliveService stays active.
         viewModel.flushLocalSync()
@@ -133,9 +148,19 @@ fun AppNavigation(viewModel: MainViewModel, onPickKey: ((String) -> Unit) -> Uni
     val syncError by viewModel.syncError.collectAsState()
     val recycleProfiles by viewModel.recycleProfiles.collectAsState()
     val recycleKeys by viewModel.recycleKeys.collectAsState()
+    val appLocked by viewModel.appLocked.collectAsState()
+    val pendingLegalMeta by viewModel.pendingLegalMeta.collectAsState()
+    val legalAckBusy by viewModel.legalAckBusy.collectAsState()
+    val activeRemoteDesktop by viewModel.activeRemoteDesktop.collectAsState()
+    val activeProfile by viewModel.activeProfile.collectAsState()
+    val clipboardHistory by viewModel.clipboardHistory.collectAsState()
+    val clipboardKillSwitch by viewModel.clipboardKillSwitch.collectAsState()
+    val remoteIdleWarnSecs by viewModel.remoteIdleWarnSecs.collectAsState()
+    val prefs by viewModel.preferences.collectAsState()
 
     var editingProfile by remember { mutableStateOf<ConnectionProfile?>(null) }
     var showRecycleBin by remember { mutableStateOf(false) }
+    var showClipboardHistory by remember { mutableStateOf(false) }
 
     var showExitDialog by remember { mutableStateOf(false) }
     var exitSyncing by remember { mutableStateOf(false) }
@@ -269,14 +294,72 @@ fun AppNavigation(viewModel: MainViewModel, onPickKey: ((String) -> Unit) -> Uni
         }
     }
 
+    if (appLocked && prefs.biometricLockEnabled) {
+        AppLockScreen(
+            email = signedInEmail.orEmpty(),
+            passkeyChallengeJsonProvider = { viewModel.fetchPasskeyUnlockOptions() },
+            onVerifyPasskey = { chId, respJson -> viewModel.verifyPasskeyUnlockResponse(chId, respJson) },
+            onVerifyPassword = { pw -> viewModel.verifyAppLockPassword(pw) },
+            onUnlocked = { viewModel.unlockApp() },
+            onSignOut = {
+                viewModel.unlockApp()
+                viewModel.logout()
+            },
+        )
+        return
+    }
+
+    if (activeRemoteDesktop != null && activeProfile != null) {
+        val (rdProto, rdLocalPort, rdRemotePort) = activeRemoteDesktop!!
+        RemoteDesktopScreen(
+            profile = activeProfile!!,
+            protocol = rdProto,
+            localPort = rdLocalPort,
+            remotePort = rdRemotePort,
+            clipboardPaused = clipboardKillSwitch,
+            onToggleClipboardPaused = { viewModel.setClipboardKillSwitch(it) },
+            onCaptureClipboard = { txt, src -> viewModel.captureClipboard(txt, src) },
+            onOpenClipboardHistory = { showClipboardHistory = true },
+            onSharedFolderPicked = { uri ->
+                viewModel.updateProfile(
+                    activeProfile!!.copy(
+                        remoteDesktop = activeProfile!!.remoteDesktop.copy(
+                            driveShare = true,
+                            driveShareUri = uri.toString(),
+                        ),
+                    ),
+                )
+            },
+            onRerunSetup = { viewModel.clearActiveRemoteDesktop() },
+            onUserActivity = { viewModel.bumpRemoteActivity() },
+            onDisconnect = { viewModel.clearActiveRemoteDesktop() },
+        )
+        if (showClipboardHistory) {
+            ClipboardHistoryDialog(
+                items = clipboardHistory,
+                killSwitchOn = clipboardKillSwitch,
+                clearSecs = prefs.clipboardClearSecs,
+                onToggleKillSwitch = { viewModel.setClipboardKillSwitch(it) },
+                onCopy = { item ->
+                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cb.setPrimaryClip(ClipData.newPlainText("EasySSH", item.text))
+                },
+                onRemove = { viewModel.removeClipboardItem(it) },
+                onClearAll = { viewModel.clearClipboardHistory() },
+                onDismiss = { showClipboardHistory = false },
+            )
+        }
+        return
+    }
+
     if (showRecycleBin) {
         AlertDialog(
             onDismissRequest = { showRecycleBin = false },
-            title = { Text("Recycle Bin (${recycleProfiles.size + recycleKeys.size})") },
+            title = { Text("Recycle Bin & Archive (${recycleProfiles.size + recycleKeys.size})") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Deleted hosts and SSH keys stay here for 30 days before permanent removal.",
+                        "Days 0–30: Recycle Bin. Days 31–180: Extended Archive. Day 181: automatic permanent purge.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     if (recycleProfiles.isEmpty() && recycleKeys.isEmpty()) {
@@ -293,13 +376,18 @@ fun AppNavigation(viewModel: MainViewModel, onPickKey: ((String) -> Unit) -> Uni
                         ) {
                             items(recycleProfiles, key = { "p:${it.id}" }) { p ->
                                 val delMs = if (p.deletedAt > 0L) p.deletedAt else p.updatedAt
-                                val daysLeft = (30L - ((System.currentTimeMillis() - delMs) / 86_400_000L).coerceAtLeast(0L)).coerceAtLeast(0L)
+                                val elapsed = ((System.currentTimeMillis() - delMs) / 86_400_000L).coerceAtLeast(0L)
+                                val isArchive = elapsed > 30L
+                                val daysLeft = ((if (isArchive) 180L else 30L) - elapsed).coerceAtLeast(0L)
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(1.dp, extra.border),
                                 ) {
                                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text("Host: ${p.name} (${daysLeft}d left)", fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            "Host: ${p.name} (${if (isArchive) "Archive · ${daysLeft}d till wipe" else "${daysLeft}d in bin"})",
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                         Text("${p.username}@${p.host}:${p.port}", fontFamily = MonoFontFamily, style = MaterialTheme.typography.bodySmall)
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             OutlinedButton(onClick = { viewModel.restoreProfile(p.id) }) { Text("Restore") }
@@ -313,13 +401,18 @@ fun AppNavigation(viewModel: MainViewModel, onPickKey: ((String) -> Unit) -> Uni
                             }
                             items(recycleKeys, key = { "k:${it.id}" }) { k ->
                                 val delMs = if (k.deletedAt > 0L) k.deletedAt else k.updatedAt
-                                val daysLeft = (30L - ((System.currentTimeMillis() - delMs) / 86_400_000L).coerceAtLeast(0L)).coerceAtLeast(0L)
+                                val elapsed = ((System.currentTimeMillis() - delMs) / 86_400_000L).coerceAtLeast(0L)
+                                val isArchive = elapsed > 30L
+                                val daysLeft = ((if (isArchive) 180L else 30L) - elapsed).coerceAtLeast(0L)
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(1.dp, extra.border),
                                 ) {
                                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text("SSH Key: ${k.name} (${daysLeft}d left)", fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            "SSH Key: ${k.name} (${if (isArchive) "Archive · ${daysLeft}d till wipe" else "${daysLeft}d in bin"})",
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                         Text(k.keyType, fontFamily = MonoFontFamily, style = MaterialTheme.typography.bodySmall)
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             OutlinedButton(onClick = { viewModel.restoreKey(k.id) }) { Text("Restore") }
@@ -390,6 +483,26 @@ fun AppNavigation(viewModel: MainViewModel, onPickKey: ((String) -> Unit) -> Uni
                 Button(onClick = { viewModel.resolveSyncConflict(keepLocal = true) }) {
                     Text("Keep Local")
                 }
+            },
+        )
+    }
+
+    pendingLegalMeta?.let { meta ->
+        LegalUpdateDialog(
+            meta = meta,
+            busy = legalAckBusy,
+            onAcknowledge = { viewModel.acknowledgePendingLegal() },
+            onSignOut = { viewModel.logout() },
+        )
+    }
+
+    remoteIdleWarnSecs?.let { secs ->
+        AlertDialog(
+            onDismissRequest = { viewModel.bumpRemoteActivity() },
+            title = { Text("Idle Session Warning") },
+            text = { Text("Auto-disconnecting remote session in ${secs}s due to inactivity.") },
+            confirmButton = {
+                Button(onClick = { viewModel.bumpRemoteActivity() }) { Text("Stay Connected") }
             },
         )
     }
@@ -480,8 +593,11 @@ private fun AccountDeletionCountdownScreen(
     viewModel: MainViewModel,
 ) {
     val busy by viewModel.authBusy.collectAsState()
+    val selfCancelAllowed by viewModel.selfCancelAllowed.collectAsState()
+    val isOwner by viewModel.isOwner.collectAsState()
     val extra = LocalEasySSHColors.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var note by remember { mutableStateOf("") }
 
     LaunchedEffect(scheduledAtIso) {
         while (true) {
@@ -491,8 +607,9 @@ private fun AccountDeletionCountdownScreen(
     }
 
     val targetMs = remember(scheduledAtIso) {
-        CrossPlatformVaultCrypto.parseUtcIsoMillis(scheduledAtIso) ?: (System.currentTimeMillis() + 30L * 86_400_000L)
+        CrossPlatformVaultCrypto.parseUtcIsoMillis(scheduledAtIso) ?: (System.currentTimeMillis() + 180L * 86_400_000L)
     }
+    val canSelfCancel = isOwner || selfCancelAllowed
     val diffSec = ((targetMs - nowMs) / 1000L).coerceAtLeast(0L)
     val dd = diffSec / 86400L
     val hh = (diffSec % 86400L) / 3600L
@@ -533,12 +650,33 @@ private fun AccountDeletionCountdownScreen(
             )
         }
         Spacer(Modifier.height(20.dp))
-        if (targetMs > nowMs) {
+        if (targetMs > nowMs && canSelfCancel) {
             Button(
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth().widthIn(max = 360.dp),
                 onClick = { viewModel.cancelAccountDeletion() },
             ) { Text("Cancel Deletion & Restore Account") }
+            Spacer(Modifier.height(8.dp))
+        } else if (targetMs > nowMs) {
+            OutlinedTextField(
+                value = note,
+                onValueChange = { note = it },
+                label = { Text("Optional note for review") },
+                modifier = Modifier.fillMaxWidth().widthIn(max = 360.dp),
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().widthIn(max = 360.dp),
+                onClick = { viewModel.submitRetentionRequest("restore", null, note); note = "" },
+            ) { Text("Request Account Restoration") }
+            Spacer(Modifier.height(8.dp))
+            Button(
+                enabled = !busy,
+                colors = ButtonDefaults.buttonColors(containerColor = extra.danger, contentColor = Color.White),
+                modifier = Modifier.fillMaxWidth().widthIn(max = 360.dp),
+                onClick = { viewModel.submitRetentionRequest("permanent_wipe", null, note); note = "" },
+            ) { Text("Request Permanent Wipe Now") }
             Spacer(Modifier.height(8.dp))
         }
         OutlinedButton(
@@ -600,10 +738,14 @@ private fun HomeScaffold(
         }
     }
 
+    val ctx = LocalContext.current
+    val isTv = remember(ctx) { isTvDevice(ctx) }
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
+        val padH = if (isTv) tvOverscanHorizontal(maxWidth) else 0.dp
+        val padV = if (isTv) tvOverscanVertical(maxHeight) else 0.dp
+        val useRail = maxWidth >= 600.dp || isTv
         if (useRail) {
-            Row(modifier = Modifier.fillMaxSize()) {
+            Row(modifier = Modifier.fillMaxSize().padding(horizontal = padH, vertical = padV)) {
                 NavigationRail {
                     NavigationRailItem(
                         icon = { Icon(Icons.Default.Dns, contentDescription = "Hosts") },
@@ -705,10 +847,14 @@ fun ConnectedScreen(
         }
     }
 
+    val ctx = LocalContext.current
+    val isTv = remember(ctx) { isTvDevice(ctx) }
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
+        val padH = if (isTv) tvOverscanHorizontal(maxWidth) else 0.dp
+        val padV = if (isTv) tvOverscanVertical(maxHeight) else 0.dp
+        val useRail = maxWidth >= 600.dp || isTv
         if (useRail) {
-            Row(modifier = Modifier.fillMaxSize()) {
+            Row(modifier = Modifier.fillMaxSize().padding(horizontal = padH, vertical = padV)) {
                 NavigationRail {
                     NavigationRailItem(
                         icon = { Icon(Icons.Default.Terminal, contentDescription = "Terminal") },

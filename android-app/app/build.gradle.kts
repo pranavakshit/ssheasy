@@ -39,13 +39,13 @@ android {
         }
     }
 
-    // Build separate 32-bit (armeabi-v7a) and 64-bit (arm64-v8a) APKs
+    // Build per-ABI APKs (32-bit, 64-bit, x86_64 ChromeOS/emulators) AND universal APK
     splits {
         abi {
             isEnable = true
             reset()
-            include("armeabi-v7a", "arm64-v8a")
-            isUniversalApk = false
+            include("armeabi-v7a", "arm64-v8a", "x86_64")
+            isUniversalApk = true
         }
     }
 
@@ -101,6 +101,14 @@ dependencies {
 
     // Pure-Java QR matrix encoder for offline 2FA setup QR codes
     implementation("com.google.zxing:core:3.5.3")
+
+    // Opt-in Biometric App Lock & Credential Manager Passkeys
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.credentials:credentials:1.3.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
+
+    // DocumentFile for SAF folder picker (select existing or create new folder for RDP Drive Share)
+    implementation("androidx.documentfile:documentfile:1.0.1")
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

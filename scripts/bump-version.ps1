@@ -83,7 +83,7 @@ Write-Utf8NoBom $gradlePath $gradleText
 # 6. Legal documents (bundled into easyssh-server via include_str!)
 foreach ($doc in @('PRIVACY.md', 'EULA.md', 'TERMS.md')) {
     $docPath = Join-Path $root "docs\legal\$doc"
-    Replace-Once $docPath '(?m)^(\*\*Version:\*\*\s*)\d+\.\d+\.\d+' ('${1}' + $newVer)
+    Replace-Once $docPath '(?m)^(\*\*Product Version:\*\*\s*`)\d+\.\d+\.\d+(`)' ('${1}' + $newVer + '${2}')
 }
 
 Write-Host "Bumped EasySSH: $oldVer -> $newVer (Android versionCode: $oldCode -> $newCode)"

@@ -18,8 +18,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import `in`.pranavakshit.easyssh.data.AuthMethod
 import `in`.pranavakshit.easyssh.data.ConnectionProfile
-import `in`.pranavakshit.easyssh.data.EnvTag
+import `in`.pranavakshit.easyssh.data.EnvTags
+import `in`.pranavakshit.easyssh.data.RemoteDesktopPrefs
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.components.EnvTagSelector
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -31,6 +33,7 @@ fun ProfileEditorScreen(
 ) {
     val keys by viewModel.keys.collectAsState()
     val allProfiles by viewModel.profiles.collectAsState()
+    val prefs by viewModel.preferences.collectAsState()
 
     var name by remember { mutableStateOf(editing?.name ?: "") }
     var host by remember { mutableStateOf(editing?.host ?: "") }
@@ -44,7 +47,8 @@ fun ProfileEditorScreen(
     var passphrase by remember { mutableStateOf("") }
     var showPassphrase by remember { mutableStateOf(false) }
     var group by remember { mutableStateOf(editing?.group ?: "") }
-    var envTag by remember { mutableStateOf(editing?.envTag ?: EnvTag.DEV) }
+    var envTag by remember { mutableStateOf(EnvTags.normalizeTag(editing?.envTag)) }
+    var rdPrefs by remember { mutableStateOf(editing?.remoteDesktop ?: RemoteDesktopPrefs()) }
     var notes by remember { mutableStateOf(editing?.notes ?: "") }
     var jumpHostId by remember { mutableStateOf(editing?.jumpHostId) }
     var useSudo by remember { mutableStateOf(editing?.useSudoForOps ?: false) }
@@ -93,15 +97,14 @@ fun ProfileEditorScreen(
             }
 
             Text("Environment Tag", style = MaterialTheme.typography.labelMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                EnvTag.entries.forEach { tag ->
-                    FilterChip(
-                        selected = envTag == tag,
-                        onClick = { envTag = tag },
-                        label = { Text(tag.name) },
-                    )
-                }
-            }
+            EnvTagSelector(
+                selectedTag = envTag,
+                customTags = prefs.customEnvTags,
+                hostCounts = viewModel.hostCountsByTag(),
+                onSelect = { envTag = it },
+                onAddCustomTag = { n, c -> viewModel.addCustomEnvTag(n, c) },
+                onDeleteCustomTag = { n -> viewModel.deleteCustomEnvTag(n) },
+            )
 
             Text("Authentication", style = MaterialTheme.typography.labelMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -247,6 +250,7 @@ fun ProfileEditorScreen(
                             jumpHostId = jumpHostId,
                             useSudoForOps = useSudo,
                             macAddress = macAddress.trim().takeIf { it.isNotEmpty() },
+                            remoteDesktop = rdPrefs,
                         )
                     } else {
                         viewModel.updateProfile(
@@ -264,6 +268,7 @@ fun ProfileEditorScreen(
                                 jumpHostId = jumpHostId,
                                 useSudoForOps = useSudo,
                                 macAddress = macAddress.trim().takeIf { it.isNotEmpty() },
+                                remoteDesktop = rdPrefs,
                             ),
                             newPassword = password.takeIf { it.isNotEmpty() },
                             newPassphrase = passphrase.takeIf { it.isNotEmpty() },

@@ -31,8 +31,8 @@ class ProfileManager(context: Context) {
 
     private fun pruneExpired(list: List<ConnectionProfile>): List<ConnectionProfile> {
         val now = System.currentTimeMillis()
-        val purgeAfterMs = 30L * 86_400_000L
-        val dropAfterMs = 60L * 86_400_000L
+        val purgeAfterMs = 180L * 86_400_000L // Days 0–30 Recycle Bin, Days 31–180 Extended Archive, Day 181 purge
+        val dropAfterMs = 210L * 86_400_000L
         return list.mapNotNull { p ->
             if (!p.deleted) return@mapNotNull p
             val ts = if (p.deletedAt > 0L) p.deletedAt else p.updatedAt
@@ -57,7 +57,12 @@ class ProfileManager(context: Context) {
         val parsed: List<ConnectionProfile> = runCatching { gson.fromJson<List<ConnectionProfile>>(rawJson, type) }.getOrNull() ?: emptyList()
 
         var migrated = currentJson == null && parsed.isNotEmpty()
-        val sanitized = parsed.map { p ->
+        val sanitized = parsed.map { raw ->
+            val normTag = EnvTags.normalizeTag(raw.envTag)
+            val p = if (normTag != raw.envTag) {
+                migrated = true
+                raw.copy(envTag = normTag)
+            } else raw
             if (!p.passphrase.isNullOrEmpty() && p.encryptedPassphrase.isEmpty()) {
                 migrated = true
                 p.copy(encryptedPassphrase = CryptoManager.encrypt(p.passphrase), passphrase = null)
@@ -166,6 +171,20 @@ class ProfileManager(context: Context) {
             }
         }
         persist()
+    }
+
+    fun reassignTagToNone(tagName: String): Int {
+        val norm = EnvTags.normalizeCustomName(tagName)
+        val now = System.currentTimeMillis()
+        var moved = 0
+        backingList = backingList.map {
+            if (!it.purged && EnvTags.normalizeTag(it.envTag) == norm) {
+                moved++
+                it.copy(envTag = "none", updatedAt = now)
+            } else it
+        }
+        if (moved > 0) persist()
+        return moved
     }
 
     fun replaceAllFromSync(list: List<ConnectionProfile>) {
