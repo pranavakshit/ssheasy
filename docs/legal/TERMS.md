@@ -2,7 +2,7 @@
 
 **Effective Date:** December 31, 2026  
 **Legal Version:** `2026-12-31.1`  
-**Product Version:** `2.0.0`  
+**Product Version:** `2.0.1`  
 **Web App:** `https://easyssh.pranavakshit.in`  
 **API Endpoint:** `https://api.pranavakshit.in/easyssh`  
 **Operator:** Pranav Akshit (Individual Developer), Jammu, Jammu & Kashmir, India  

@@ -44,7 +44,9 @@ import `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto
 import `in`.pranavakshit.easyssh.ui.AndroidSyncStage
 import `in`.pranavakshit.easyssh.ui.MainViewModel
 import `in`.pranavakshit.easyssh.ui.components.ClipboardHistoryDialog
+import `in`.pranavakshit.easyssh.ui.components.LegalDocDialog
 import `in`.pranavakshit.easyssh.ui.components.LegalUpdateDialog
+import `in`.pranavakshit.easyssh.ui.components.LocalOpenLegalDoc
 import `in`.pranavakshit.easyssh.ui.components.SkeletonBox
 import `in`.pranavakshit.easyssh.ui.components.SkeletonCard
 import `in`.pranavakshit.easyssh.ui.components.isTvDevice
@@ -95,11 +97,21 @@ class MainActivity : FragmentActivity() {
                 }
             }
             EasySSHTheme(themeMode = prefs.themeMode) {
-                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    AppNavigation(viewModel, onPickKey = { callback ->
-                        pendingKeySelection = callback
-                        pickKeyFile.launch("*/*")
-                    })
+                var openLegalUrl by remember { mutableStateOf<String?>(null) }
+                CompositionLocalProvider(LocalOpenLegalDoc provides { url -> openLegalUrl = url }) {
+                    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        AppNavigation(viewModel, onPickKey = { callback ->
+                            pendingKeySelection = callback
+                            pickKeyFile.launch("*/*")
+                        })
+                    }
+                    openLegalUrl?.let { url ->
+                        LegalDocDialog(
+                            initialUrlOrPath = url,
+                            apiBase = prefs.syncServerUrl,
+                            onDismiss = { openLegalUrl = null },
+                        )
+                    }
                 }
             }
         }

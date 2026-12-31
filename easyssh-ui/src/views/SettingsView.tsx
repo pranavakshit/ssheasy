@@ -1,4 +1,5 @@
 import { FolderOpen, Lock, ShieldCheck, Timer, Trash2 } from 'lucide-react';
+import type { LegalDocPath } from '../components/LegalDocModal';
 import { getTransport } from '../platform/transport';
 import type { AppPreferences, DataDirStatus, KnownHostEntry, ThemeMode } from '../platform/types';
 import { getSystemPrefersDark } from '../platform/theme';
@@ -30,6 +31,7 @@ interface SettingsViewProps {
   onSavePrefs: (next: AppPreferences) => Promise<void>;
   onRemoveKnownHost: (id: string) => Promise<void>;
   onThemeChange: (mode: ThemeMode) => void;
+  onOpenLegalDoc?: (path: LegalDocPath) => void;
 }
 
 export function SettingsView({
@@ -40,6 +42,7 @@ export function SettingsView({
   onSavePrefs,
   onRemoveKnownHost,
   onThemeChange,
+  onOpenLegalDoc,
 }: SettingsViewProps) {
   const sysDark = getSystemPrefersDark();
   const isDesktop = getTransport().isDesktop;
@@ -281,10 +284,22 @@ export function SettingsView({
 
         <section className="settings-section">
           <h2>Legal &amp; Support</h2>
-          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12.5 }}>
-            <a href={`${legalBase}/privacy`} target={isDesktop ? '_blank' : undefined} rel="noreferrer" style={{ color: 'var(--accent)' }}>Privacy Policy (/privacy)</a>
-            <a href={`${legalBase}/eula`} target={isDesktop ? '_blank' : undefined} rel="noreferrer" style={{ color: 'var(--accent)' }}>EULA (/eula)</a>
-            <a href={`${legalBase}/tnc`} target={isDesktop ? '_blank' : undefined} rel="noreferrer" style={{ color: 'var(--accent)' }}>Terms &amp; Conditions (/tnc)</a>
+          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12.5, alignItems: 'center' }}>
+            {isDesktop && onOpenLegalDoc ? (
+              <>
+                <button type="button" className="btn btn-ghost btn-sm" style={{ color: 'var(--accent)', padding: '2px 4px', height: 'auto' }} onClick={() => onOpenLegalDoc('/privacy')}>Privacy Policy</button>
+                <button type="button" className="btn btn-ghost btn-sm" style={{ color: 'var(--accent)', padding: '2px 4px', height: 'auto' }} onClick={() => onOpenLegalDoc('/eula')}>EULA</button>
+                <button type="button" className="btn btn-ghost btn-sm" style={{ color: 'var(--accent)', padding: '2px 4px', height: 'auto' }} onClick={() => onOpenLegalDoc('/tnc')}>Terms &amp; Conditions</button>
+                <button type="button" className="btn btn-ghost btn-sm" style={{ color: 'var(--accent)', padding: '2px 4px', height: 'auto' }} onClick={() => onOpenLegalDoc('/account/delete')}>Account Deletion</button>
+              </>
+            ) : (
+              <>
+                <a href={`${legalBase}/privacy`} style={{ color: 'var(--accent)' }}>Privacy Policy (/privacy)</a>
+                <a href={`${legalBase}/eula`} style={{ color: 'var(--accent)' }}>EULA (/eula)</a>
+                <a href={`${legalBase}/tnc`} style={{ color: 'var(--accent)' }}>Terms &amp; Conditions (/tnc)</a>
+                <a href={`${legalBase}/account/delete`} style={{ color: 'var(--accent)' }}>Account Deletion (/account/delete)</a>
+              </>
+            )}
             <a href="mailto:support@pranavakshit.in" style={{ color: 'var(--accent)' }}>support@pranavakshit.in</a>
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>

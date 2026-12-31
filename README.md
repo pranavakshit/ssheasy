@@ -1,6 +1,6 @@
 # EasySSH
 
-Unified, zero-telemetry, **1:1 feature-parity** SSH & Remote Desktop operations suite (**v2.0.0**, Android `versionCode = 4`) across **Windows 10/11 Desktop**, **Linux / ChromeOS**, **Web PWA**, and **Android (Phone, Tablet, Foldable, Samsung DeX, Desktop Mode, Android TV, ChromeOS & read-only Android Auto)**, backed by a self-hosted Rust server deployed at **`https://api.pranavakshit.in/easyssh`** (with legacy **`https://easyssh.pranavakshit.in`** kept live).
+Unified, zero-telemetry, **1:1 feature-parity** SSH & Remote Desktop operations suite (**v2.0.1**, Android `versionCode = 5`) across **Windows 10/11 Desktop**, **Linux / ChromeOS**, **Web PWA**, and **Android (Phone, Tablet, Foldable, Samsung DeX, Desktop Mode, Android TV, ChromeOS & read-only Android Auto)**, backed by a self-hosted Rust server deployed at **`https://api.pranavakshit.in/easyssh`** (with legacy **`https://easyssh.pranavakshit.in`** kept live).
 
 Evolved from [ssheasy.com](https://ssheasy.com) (`https://github.com/pranavakshit/ssheasy`).
 
@@ -22,7 +22,7 @@ Evolved from [ssheasy.com](https://ssheasy.com) (`https://github.com/pranavakshi
 - **Opt-In App Lock & Passkeys:** Disabled by default (`Settings → App Lock`). Supports OS biometrics/PIN fallback, FIDO2/WebAuthn passkeys, and account password fallback with `0s / 60s / 300s / 900s` re-lock timeouts while keeping active sessions alive behind lock.
 - **Session Timeouts:** Mandatory **5-minute Web browser inactivity auto-logout** (`60s` warning `[Stay Signed In]`, `BroadcastChannel` cross-tab sign-out) + configurable **Idle Remote Session Auto-Disconnect** (`5m / 10m / 15m / 30m / 1h / 2h / 4h / 8h / Never`, default `Never`, input-only reset, skips auto-reconnect, triggers Auto-Sync).
 - **180-Day Retention Lifecycle:** Days 0–30 self-service Recycle Bin & deletion cancel; Days 31–180 Extended Archive & tracked restore/permanent-wipe requests; Day 181 automated purge. Configurable inactivity expiry (`30/60/90/180/365d max`) with bidirectional approval for `Never delete ↔ Auto-delete` (`5 requests / 30 min` rate limit).
-- **Transparent 2-Section Legal Docs + Update Popup:** `docs/legal/{PRIVACY,EULA,TERMS}.md` and `/privacy`, `/eula`, `/tnc` present a plain-English **`In Simple Words (Non-Binding Summary)`** above the binding **`Legal, to Be Referred`**, plus an in-app **Legal & Privacy Updated** modal keyed on `LEGAL_VERSION = "2026-12-31.1"`.
+- **Transparent 2-Section Legal Docs + In-App Renderers & Update Popup:** `docs/legal/{PRIVACY,EULA,TERMS}.md` and `/privacy`, `/eula`, `/tnc`, `/account/delete` present a plain-English **`In Simple Words (Non-Binding Summary)`** above the binding **`Legal, to Be Referred`**, plus an in-app **Legal & Privacy Updated** modal keyed on `LEGAL_VERSION = "2026-12-31.1"`. **Windows Desktop** fetches & sanitizes the live HTML inside an isolated `<iframe sandbox="">` modal (`LegalDocModal.tsx`); **Android** renders the live URLs inside a hardened Compose `WebView` dialog (`LegalDocDialog.kt` — JS/file/mixed-content disabled, in-dialog tab/link routing); **Web** opens native links directly as intended.
 - **Adaptive Android + Universal D-Pad/Mouse Focus + Android Auto:** Fluid `BoxWithConstraints` layout across Phone/Tablet/Foldable/DeX/ChromeOS and arbitrary TVs (overscan safe margins). `#58A6FF` focus/hover rings on ALL Android devices including phones. Android Auto displays a connect-from-mobile message when disconnected, lock prompt when App Lock is engaged, and **only `Monitor` and `Containers` tabs** when connected (`TabTemplate` API 6+ with 2-row `ListTemplate` fallback).
 
 ## Live Endpoints
@@ -68,18 +68,18 @@ sudo apt update && sudo apt install -y build-essential cmake ninja-build nasm pk
 
 ## Release Artifacts (`releases/`)
 
-All historical (`1.1.0`, `1.1.1`) and current (`2.0.0`) binaries are retained side-by-side and indexed in `releases/SHA256SUMS.txt` (20 entries):
+All historical (`1.1.0`, `1.1.1`, `2.0.0`) and current (`2.0.1`) binaries are retained side-by-side and indexed in `releases/SHA256SUMS.txt` (28 entries):
 
-- **Latest (`v2.0.0`, Android `versionCode = 4`):**
-  - `releases/windows/x64/EasySSH_2.0.0_x64-setup.exe` (`5,167,581 bytes`)
-  - `releases/windows/x64/EasySSH_2.0.0_x64-portable.exe` (`17,986,048 bytes`)
-  - `releases/windows/arm64/EasySSH_2.0.0_arm64-setup.exe` (`4,689,176 bytes`)
-  - `releases/windows/arm64/EasySSH_2.0.0_arm64-portable.exe` (`15,092,736 bytes`)
-  - `releases/android/EasySSH-2.0.0-arm64-v8a.apk` (`6,603,938 bytes`, V2 signed, R8 minified, verified cold launch on Mi 11X `PID 21014`, `247ms`)
-  - `releases/android/EasySSH-2.0.0-armeabi-v7a.apk` (`6,603,938 bytes`)
-  - `releases/android/EasySSH-2.0.0-x86_64.apk` (`6,603,938 bytes`)
-  - `releases/android/EasySSH-2.0.0-universal.apk` (`6,603,938 bytes`)
-- **Retained Previous Releases:** `v1.1.1` (`vc=3`, 6 binaries) and `v1.1.0` (`vc=2`, 6 binaries).
+- **Latest (`v2.0.1`, Android `versionCode = 5` — In-App Legal Document Viewers):**
+  - `releases/windows/x64/EasySSH_2.0.1_x64-setup.exe` (`5,168,710 bytes`)
+  - `releases/windows/x64/EasySSH_2.0.1_x64-portable.exe` (`17,987,584 bytes`)
+  - `releases/windows/arm64/EasySSH_2.0.1_arm64-setup.exe` (`4,687,869 bytes`)
+  - `releases/windows/arm64/EasySSH_2.0.1_arm64-portable.exe` (`15,095,808 bytes`)
+  - `releases/android/EasySSH-2.0.1-arm64-v8a.apk` (`6,616,111 bytes`, V2 signed, R8 minified, verified cold launch on Mi 11X `PID 30140`, `214ms`)
+  - `releases/android/EasySSH-2.0.1-armeabi-v7a.apk` (`6,616,111 bytes`)
+  - `releases/android/EasySSH-2.0.1-x86_64.apk` (`6,616,111 bytes`)
+  - `releases/android/EasySSH-2.0.1-universal.apk` (`6,616,111 bytes`)
+- **Retained Previous Releases:** `v2.0.0` (`vc=4`, 8 binaries), `v1.1.1` (`vc=3`, 6 binaries), and `v1.1.0` (`vc=2`, 6 binaries).
 - *Note:* Native FreeRDP `.so` libraries (`scripts/build-freerdp-android.sh`) and Linux `.deb`/`.AppImage` packages are ready to compile as soon as the one-time WSL2 `sudo apt install` above is run.
 
 ## Security Highlights

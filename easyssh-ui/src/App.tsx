@@ -61,6 +61,7 @@ import type {
 import { AccountDeletionScreen } from './components/AccountDeletionScreen';
 import { AppLockScreen } from './components/AppLockScreen';
 import { ClipboardHistoryDrawer, type ClipboardHistoryEntry } from './components/ClipboardHistoryDrawer';
+import { LegalDocModal, type LegalDocPath } from './components/LegalDocModal';
 import { LegalUpdateModal } from './components/LegalUpdateModal';
 import { Modal } from './components/Modal';
 import { QuickSwitcherModal } from './components/QuickSwitcherModal';
@@ -175,6 +176,7 @@ export function App() {
   const appLockInitRef = useRef(false);
   const hiddenAtRef = useRef<number | null>(null);
   const [legalMeta, setLegalMeta] = useState<LegalMeta | null>(null);
+  const [legalDocPath, setLegalDocPath] = useState<LegalDocPath | null>(null);
   const [legalBusy, setLegalBusy] = useState(false);
   const lastUserActivityRef = useRef<number>(Date.now());
   const lastRemoteActivityRef = useRef<number>(Date.now());
@@ -971,6 +973,7 @@ export function App() {
         open={Boolean(legalMeta)}
         meta={legalMeta}
         busy={legalBusy}
+        onOpenLegalDoc={setLegalDocPath}
         onAcknowledge={async () => {
           if (!legalMeta) return;
           setLegalBusy(true);
@@ -995,6 +998,15 @@ export function App() {
         }}
         onSignOut={() => void handleForceSignOut()}
       />
+
+      {legalDocPath && (
+        <LegalDocModal
+          open
+          initialPath={legalDocPath}
+          apiBase={buildApiBase(prefs.syncServerUrl)}
+          onClose={() => setLegalDocPath(null)}
+        />
+      )}
 
       {appLocked && (
         <AppLockScreen
@@ -1261,6 +1273,7 @@ export function App() {
         <AccountView
           fullScreenGate
           prefs={prefs}
+          onOpenLegalDoc={setLegalDocPath}
           onToast={pushToast}
           onVaultRestored={refresh}
           onAuthenticated={() => {
@@ -1579,6 +1592,7 @@ export function App() {
             prefs={prefs}
             recycleCount={recycleItems.length}
             onOpenRecycleBin={() => setRecycleOpen(true)}
+            onOpenLegalDoc={setLegalDocPath}
             onToast={pushToast}
             onVaultRestored={refresh}
           />
@@ -1592,6 +1606,7 @@ export function App() {
             onSavePrefs={handleSavePrefs}
             onRemoveKnownHost={handleRemoveKnownHost}
             onThemeChange={handleThemeChange}
+            onOpenLegalDoc={setLegalDocPath}
           />
         )}
       </main>

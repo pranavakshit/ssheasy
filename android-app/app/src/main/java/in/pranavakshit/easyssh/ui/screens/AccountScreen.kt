@@ -39,6 +39,7 @@ import `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto
 import `in`.pranavakshit.easyssh.security.QrCodeHelper
 import `in`.pranavakshit.easyssh.ui.AndroidSyncStage
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.components.LocalOpenLegalDoc
 import `in`.pranavakshit.easyssh.ui.components.SkeletonBox
 import `in`.pranavakshit.easyssh.ui.theme.LocalEasySSHColors
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +57,7 @@ fun AccountScreen(
     val prefs by viewModel.preferences.collectAsState()
     val apiBase = prefs.syncServerUrl.trimEnd('/')
     val context = LocalContext.current
+    val openLegalDoc = LocalOpenLegalDoc.current
     val extra = LocalEasySSHColors.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -354,9 +356,7 @@ fun AccountScreen(
                             "Terms" to "$apiBase/tnc",
                             "Deletion" to "$apiBase/account/delete",
                         ).forEach { (label, url) ->
-                            TextButton(onClick = {
-                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-                            }) { Text(label, style = MaterialTheme.typography.labelSmall) }
+                            TextButton(onClick = { openLegalDoc(url) }) { Text(label, style = MaterialTheme.typography.labelSmall) }
                         }
                     }
                 }
@@ -628,9 +628,7 @@ fun AccountScreen(
                             "Terms & Conditions" to "$apiBase/tnc",
                             "Account Deletion Page" to "$apiBase/account/delete",
                         ).forEach { (label, url) ->
-                            TextButton(onClick = {
-                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-                            }) { Text(label) }
+                            TextButton(onClick = { openLegalDoc(url) }) { Text(label) }
                         }
                     }
                 }

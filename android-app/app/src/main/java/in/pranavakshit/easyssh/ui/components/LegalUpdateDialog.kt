@@ -1,14 +1,11 @@
 package `in`.pranavakshit.easyssh.ui.components
 
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import `in`.pranavakshit.easyssh.ui.theme.LocalEasySSHColors
@@ -29,14 +26,8 @@ fun LegalUpdateDialog(
     onAcknowledge: () -> Unit,
     onSignOut: () -> Unit,
 ) {
-    val context = LocalContext.current
+    val openLegalDoc = LocalOpenLegalDoc.current
     val extra = LocalEasySSHColors.current
-
-    fun openUrl(url: String) {
-        runCatching {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }
-    }
 
     AlertDialog(
         onDismissRequest = {},
@@ -57,9 +48,9 @@ fun LegalUpdateDialog(
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TextButton(onClick = { openUrl(meta.privacyUrl) }) { Text("Privacy") }
-                    TextButton(onClick = { openUrl(meta.eulaUrl) }) { Text("EULA") }
-                    TextButton(onClick = { openUrl(meta.tncUrl) }) { Text("Terms") }
+                    TextButton(onClick = { openLegalDoc(meta.privacyUrl) }) { Text("Privacy") }
+                    TextButton(onClick = { openLegalDoc(meta.eulaUrl) }) { Text("EULA") }
+                    TextButton(onClick = { openLegalDoc(meta.tncUrl) }) { Text("Terms") }
                 }
             }
         },

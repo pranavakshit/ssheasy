@@ -1,6 +1,7 @@
 package `in`.pranavakshit.easyssh.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -18,6 +19,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import `in`.pranavakshit.easyssh.data.ThemeMode
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.components.LocalOpenLegalDoc
+import `in`.pranavakshit.easyssh.ui.components.easySshFocusRing
 import `in`.pranavakshit.easyssh.ui.theme.LocalEasySSHColors
 import `in`.pranavakshit.easyssh.ui.theme.MonoFontFamily
 
@@ -208,12 +211,25 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 border = BorderStroke(1.dp, extra.border),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val openLegalDoc = LocalOpenLegalDoc.current
+                val apiBase = prefs.syncServerUrl.trimEnd('/')
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("Legal & Support", style = MaterialTheme.typography.titleMedium)
-                    Text("https://easyssh.pranavakshit.in/privacy", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                    Text("https://easyssh.pranavakshit.in/eula", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                    Text("https://easyssh.pranavakshit.in/tnc", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                    Text("support@pranavakshit.in", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    listOf(
+                        "Privacy Policy" to "$apiBase/privacy",
+                        "EULA" to "$apiBase/eula",
+                        "Terms & Conditions" to "$apiBase/tnc",
+                        "Account & Data Deletion" to "$apiBase/account/delete",
+                    ).forEach { (label, url) ->
+                        TextButton(
+                            onClick = { openLegalDoc(url) },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                            modifier = Modifier.easySshFocusRing(RoundedCornerShape(8.dp)),
+                        ) {
+                            Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                    Text("support@pranavakshit.in", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
                 }
             }
         }

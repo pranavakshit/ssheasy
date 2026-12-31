@@ -1,11 +1,14 @@
 import { ExternalLink, FileText, LogOut, ShieldCheck } from 'lucide-react';
+import { getTransport } from '../platform/transport';
 import { Modal } from './Modal';
+import type { LegalDocPath } from './LegalDocModal';
 import type { LegalMeta } from '../platform/types';
 
 interface LegalUpdateModalProps {
   open: boolean;
   meta: LegalMeta | null;
   busy?: boolean;
+  onOpenLegalDoc?: (path: LegalDocPath) => void;
   onAcknowledge: () => void;
   onSignOut: () => void;
 }
@@ -14,10 +17,28 @@ export function LegalUpdateModal({
   open,
   meta,
   busy = false,
+  onOpenLegalDoc,
   onAcknowledge,
   onSignOut,
 }: LegalUpdateModalProps) {
   if (!meta) return null;
+  const isDesktop = getTransport().isDesktop;
+
+  const renderDocLink = (path: LegalDocPath, url: string, label: string) =>
+    isDesktop && onOpenLegalDoc ? (
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm"
+        style={{ color: 'var(--accent)', padding: '2px 4px', height: 'auto' }}
+        onClick={() => onOpenLegalDoc(path)}
+      >
+        {label}
+      </button>
+    ) : (
+      <a href={url} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+        {label} <ExternalLink size={11} />
+      </a>
+    );
 
   return (
     <Modal
@@ -64,15 +85,9 @@ export function LegalUpdateModal({
       </div>
 
       <div style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-        <a href={meta.urls.privacy} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          Privacy Policy <ExternalLink size={11} />
-        </a>
-        <a href={meta.urls.eula} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          EULA <ExternalLink size={11} />
-        </a>
-        <a href={meta.urls.tnc} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          Terms &amp; Conditions <ExternalLink size={11} />
-        </a>
+        {renderDocLink('/privacy', meta.urls.privacy, 'Privacy Policy')}
+        {renderDocLink('/eula', meta.urls.eula, 'EULA')}
+        {renderDocLink('/tnc', meta.urls.tnc, 'Terms & Conditions')}
       </div>
     </Modal>
   );

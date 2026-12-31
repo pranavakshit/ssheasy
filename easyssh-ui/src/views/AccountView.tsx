@@ -17,6 +17,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import type { LegalDocPath } from '../components/LegalDocModal';
 import { Modal } from '../components/Modal';
 import { SkeletonBox, SkeletonRegion } from '../components/Skeleton';
 import {
@@ -71,6 +72,7 @@ interface AccountViewProps {
   prefs: AppPreferences;
   recycleCount?: number;
   onOpenRecycleBin?: () => void;
+  onOpenLegalDoc?: (path: LegalDocPath) => void;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
   onVaultRestored?: () => void;
   fullScreenGate?: boolean;
@@ -82,6 +84,7 @@ export function AccountView({
   prefs,
   recycleCount = 0,
   onOpenRecycleBin,
+  onOpenLegalDoc,
   onToast,
   onVaultRestored,
   fullScreenGate = false,
@@ -1403,11 +1406,22 @@ export function AccountView({
             </button>
           )}
 
-          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-            <a href={transport.isDesktop ? `${apiBase}/privacy` : '/privacy'} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Privacy Policy</a>
-            <a href={transport.isDesktop ? `${apiBase}/eula` : '/eula'} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>EULA</a>
-            <a href={transport.isDesktop ? `${apiBase}/tnc` : '/tnc'} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Terms</a>
-            <a href={transport.isDesktop ? `${apiBase}/account/delete` : '/account/delete'} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Deletion Info</a>
+          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+            {transport.isDesktop && onOpenLegalDoc ? (
+              <>
+                <button type="button" className="btn btn-ghost btn-sm" style={{ color: 'var(--accent)', padding: '2px 4px', height: 'auto', fontSize: 11.5 }} onClick={() => onOpenLegalDoc('/privacy')}>Privacy Policy</button>
+                <button type="button" className="btn btn-ghost btn-sm" style={{ color: 'var(--accent)', padding: '2px 4px', height: 'auto', fontSize: 11.5 }} onClick={() => onOpenLegalDoc('/eula')}>EULA</button>
+                <button type="button" className="btn btn-ghost btn-sm" style={{ color: 'var(--accent)', padding: '2px 4px', height: 'auto', fontSize: 11.5 }} onClick={() => onOpenLegalDoc('/tnc')}>Terms</button>
+                <button type="button" className="btn btn-ghost btn-sm" style={{ color: 'var(--accent)', padding: '2px 4px', height: 'auto', fontSize: 11.5 }} onClick={() => onOpenLegalDoc('/account/delete')}>Deletion Info</button>
+              </>
+            ) : (
+              <>
+                <a href="/privacy" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Privacy Policy</a>
+                <a href="/eula" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>EULA</a>
+                <a href="/tnc" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Terms</a>
+                <a href="/account/delete" target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>Deletion Info</a>
+              </>
+            )}
           </div>
         </section>
       )}
