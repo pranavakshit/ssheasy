@@ -65,6 +65,8 @@ fun ProfilesScreen(
     val recycleProfiles by viewModel.recycleProfiles.collectAsState()
     val recycleKeys by viewModel.recycleKeys.collectAsState()
     val isConnected by viewModel.isConnected.collectAsState()
+    val isReconnecting by viewModel.isReconnecting.collectAsState()
+    val reconnectNextInSecs by viewModel.reconnectNextInSecs.collectAsState()
     val activeProfile by viewModel.activeProfile.collectAsState()
     val connectionError by viewModel.connectionError.collectAsState()
     val isConnecting by viewModel.isConnecting.collectAsState()
@@ -246,6 +248,25 @@ fun ProfilesScreen(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         EnvTagBadge(profile.envTag)
+                                        if (activeProfile?.id == profile.id && !isConnected) {
+                                            val pillColor = if (isReconnecting) extra.warning else extra.danger
+                                            val pillText = if (isReconnecting) {
+                                                if ((reconnectNextInSecs ?: 0) > 0) "Reconnecting (${reconnectNextInSecs}s)" else "Reconnecting…"
+                                            } else "Disconnected"
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = pillColor.copy(alpha = 0.16f),
+                                                border = BorderStroke(1.dp, pillColor.copy(alpha = 0.6f)),
+                                            ) {
+                                                Text(
+                                                    pillText,
+                                                    color = pillColor,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
                                     }
                                     Row {
                                         IconButton(onClick = { onEditProfile(profile) }) {
@@ -296,7 +317,7 @@ fun ProfilesScreen(
                                         }
                                     }
                                 }
-                                if (isConnected && activeProfile?.id == profile.id) {
+                                if (activeProfile?.id == profile.id && (isConnected || isReconnecting || viewModel.exitReason.collectAsState().value != null)) {
                                     Row(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically,

@@ -135,9 +135,9 @@ pub(crate) async fn open_authenticated_session(
     validate_username(&profile.username).map_err(|e| e.to_string())?;
 
     let config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(30)),
-        keepalive_interval: Some(Duration::from_secs(20)),
-        keepalive_max: 3,
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(5)),
+        keepalive_max: 2,
         ..Default::default()
     });
     let prompt = Arc::new(Mutex::new(None));

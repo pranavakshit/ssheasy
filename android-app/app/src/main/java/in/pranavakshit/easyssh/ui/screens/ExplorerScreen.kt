@@ -20,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.components.SkeletonBox
 import `in`.pranavakshit.easyssh.ui.theme.LocalEasySSHColors
 import `in`.pranavakshit.easyssh.ui.theme.MonoFontFamily
 import kotlinx.coroutines.delay
@@ -42,6 +43,7 @@ private fun fmtBytes(bytes: Long): String {
 @Composable
 fun ExplorerScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
     val files by viewModel.files.collectAsState()
+    val filesLoading by viewModel.filesLoading.collectAsState()
     val currentPath by viewModel.currentPath.collectAsState()
     val extra = LocalEasySSHColors.current
     val scope = rememberCoroutineScope()
@@ -57,6 +59,7 @@ fun ExplorerScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
     var chmodOctal by remember { mutableStateOf("644") }
     var editorTarget by remember { mutableStateOf<RemoteResourceInfo?>(null) }
     var editorText by remember { mutableStateOf("") }
+    var editorLoading by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<RemoteResourceInfo?>(null) }
 
     // Real-time 3s directory watcher
@@ -143,6 +146,22 @@ fun ExplorerScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             )
             LazyColumn(modifier = Modifier.fillMaxSize()) {
+                if (filesLoading && files.isEmpty()) {
+                    items(7) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SkeletonBox(width = 24.dp, height = 24.dp)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SkeletonBox(modifier = Modifier.fillMaxWidth(0.55f), height = 14.dp)
+                                SkeletonBox(modifier = Modifier.fillMaxWidth(0.32f), height = 11.dp)
+                            }
+                        }
+                        HorizontalDivider(color = extra.border.copy(alpha = 0.4f))
+                    }
+                } else {
                 items(filtered, key = { it.path }) { file ->
                     Row(
                         modifier = Modifier
@@ -151,13 +170,17 @@ fun ExplorerScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                                 if (file.isDirectory) {
                                     viewModel.loadFiles(file.path)
                                 } else {
+                                    editorTarget = file
+                                    editorText = ""
+                                    editorLoading = true
                                     scope.launch {
                                         runCatching { viewModel.sshService.readTextFile(file.path) }
-                                            .onSuccess { txt ->
-                                                editorTarget = file
-                                                editorText = txt
+                                            .onSuccess { txt -> editorText = txt }
+                                            .onFailure { e ->
+                                                editorTarget = null
+                                                snackbar.showSnackbar(e.message ?: "Cannot open file")
                                             }
-                                            .onFailure { e -> snackbar.showSnackbar(e.message ?: "Cannot open file") }
+                                        editorLoading = false
                                     }
                                 }
                             }
@@ -192,6 +215,7 @@ fun ExplorerScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                         }
                     }
                     HorizontalDivider(color = extra.border.copy(alpha = 0.4f))
+                }
                 }
             }
         }
@@ -308,26 +332,38 @@ fun ExplorerScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
             onDismissRequest = { editorTarget = null },
             title = { Text(target.name, fontFamily = MonoFontFamily) },
             text = {
-                OutlinedTextField(
-                    value = editorText,
-                    onValueChange = { editorText = it },
-                    textStyle = LocalTextStyle.current.copy(fontFamily = MonoFontFamily),
-                    modifier = Modifier.fillMaxWidth().height(300.dp),
-                )
+                if (editorLoading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SkeletonBox(modifier = Modifier.fillMaxWidth(0.88f), height = 12.dp)
+                        SkeletonBox(modifier = Modifier.fillMaxWidth(0.72f), height = 12.dp)
+                        SkeletonBox(modifier = Modifier.fillMaxWidth(0.94f), height = 12.dp)
+                        SkeletonBox(modifier = Modifier.fillMaxWidth(0.60f), height = 12.dp)
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = editorText,
+                        onValueChange = { editorText = it },
+                        textStyle = LocalTextStyle.current.copy(fontFamily = MonoFontFamily),
+                        modifier = Modifier.fillMaxWidth().height(300.dp),
+                    )
+                }
             },
             dismissButton = { TextButton(onClick = { editorTarget = null }) { Text("Close") } },
             confirmButton = {
-                Button(onClick = {
-                    scope.launch {
-                        runCatching { viewModel.sshService.writeTextFile(target.path, editorText) }
-                            .onSuccess {
-                                snackbar.showSnackbar("Saved ${target.name}")
-                                viewModel.loadFiles(currentPath)
-                            }
-                            .onFailure { snackbar.showSnackbar(it.message ?: "Save failed") }
-                    }
-                    editorTarget = null
-                }) { Text("Save") }
+                Button(
+                    enabled = !editorLoading,
+                    onClick = {
+                        scope.launch {
+                            runCatching { viewModel.sshService.writeTextFile(target.path, editorText) }
+                                .onSuccess {
+                                    snackbar.showSnackbar("Saved ${target.name}")
+                                    viewModel.loadFiles(currentPath)
+                                }
+                                .onFailure { snackbar.showSnackbar(it.message ?: "Save failed") }
+                        }
+                        editorTarget = null
+                    },
+                ) { Text("Save") }
             },
         )
     }

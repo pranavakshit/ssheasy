@@ -258,6 +258,8 @@ export interface MonitorSnapshot {
   net: NetInterfaceStat[];
   listeningPorts: ListeningPort[];
   gpus: GpuStat[];
+  arch?: string;
+  loggedUsersDetail?: string;
 }
 
 export interface ProcessInfo {

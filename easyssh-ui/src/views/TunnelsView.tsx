@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Copy,
   Download,
+  Lock,
   MonitorUp,
   Network,
   Plus,
@@ -14,18 +15,21 @@ import {
 } from 'lucide-react';
 import { EnvBadge } from '../components/EnvBadge';
 import { Modal } from '../components/Modal';
+import { SkeletonBox, SkeletonRegion } from '../components/Skeleton';
+import { XRDP_INSTALL_PTY_SCRIPT } from '../platform/opsCommands';
 import type { TerminalTabSession, TunnelConfig, TunnelKind } from '../platform/types';
 import { getTransport } from '../platform/transport';
 
 interface TunnelsViewProps {
   session: TerminalTabSession | null;
+  onExecInTerminal?: (cmd: string) => void;
   onToast: (msg: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
-const INSTALL_XRDP_CMD = 'sudo apt-get update && sudo apt-get install -y xrdp xfce4 xfce4-goodies && sudo systemctl enable --now xrdp';
-
-export function TunnelsView({ session, onToast }: TunnelsViewProps) {
+export function TunnelsView({ session, onExecInTerminal, onToast }: TunnelsViewProps) {
   const transport = getTransport();
+  const isDesktop = transport.isDesktop;
+
   const [savedTunnels, setSavedTunnels] = useState<TunnelConfig[]>([]);
   const [activeMap, setActiveMap] = useState<Record<string, { tunnelId: string; localPort: number }>>({});
   const [newOpen, setNewOpen] = useState(false);
@@ -36,14 +40,16 @@ export function TunnelsView({ session, onToast }: TunnelsViewProps) {
   const [tRemotePort, setTRemotePort] = useState(5432);
 
   const [xrdpInfo, setXrdpInfo] = useState<{ installed: string; active: string; desktop: string } | null>(null);
+  const [xrdpLoading, setXrdpLoading] = useState(false);
   const [keepXrdp, setKeepXrdp] = useState(false);
   const [installPreviewOpen, setInstallPreviewOpen] = useState(false);
 
   const [powerAction, setPowerAction] = useState<'reboot' | 'shutdown' | null>(null);
   const [powerConfirm, setPowerConfirm] = useState('');
 
-  const refreshXrdp = async () => {
-    if (!session?.connected) return;
+  const refreshXrdp = useCallback(async () => {
+    if (!isDesktop || !session?.connected) return;
+    setXrdpLoading(true);
     try {
       const raw = await transport.opsXrdpStatus(session.sessionId);
       const kv: Record<string, string> = {};
@@ -58,16 +64,23 @@ export function TunnelsView({ session, onToast }: TunnelsViewProps) {
       });
     } catch (err) {
       onToast(String(err), 'error');
+    } finally {
+      setXrdpLoading(false);
     }
-  };
+  }, [isDesktop, session, transport, onToast]);
 
   useEffect(() => {
+    if (!isDesktop) {
+      setXrdpInfo(null);
+      setXrdpLoading(false);
+      return;
+    }
     if (session?.connected) {
-      refreshXrdp();
+      void refreshXrdp();
     } else {
       setXrdpInfo(null);
     }
-  }, [session?.sessionId, session?.connected]);
+  }, [isDesktop, session?.sessionId, session?.connected, refreshXrdp]);
 
   const cliCommand = (t: TunnelConfig) => {
     const target = session ? `${session.profile.username}@${session.profile.host} -p ${session.profile.port}` : 'user@host';
@@ -102,6 +115,7 @@ export function TunnelsView({ session, onToast }: TunnelsViewProps) {
   };
 
   const downloadRdpFile = (port: number) => {
+    if (!isDesktop) return;
     const rdp = [
       `full address:s:127.0.0.1:${port}`,
       `username:s:${session?.profile.username ?? 'ubuntu'}`,
@@ -121,7 +135,7 @@ export function TunnelsView({ session, onToast }: TunnelsViewProps) {
   };
 
   const launchDesktopRdp = async () => {
-    if (!session?.connected) return;
+    if (!isDesktop || !session?.connected) return;
     try {
       const tun = await transport.startLocalTunnel(session.sessionId, '127.0.0.1', 0, '127.0.0.1', 3389);
       await transport.launchMstsc(tun.localPort);
@@ -157,7 +171,7 @@ export function TunnelsView({ session, onToast }: TunnelsViewProps) {
             <Network size={16} />
             <h2>Port Forwarding Tunnels</h2>
           </div>
-          {!transport.isDesktop && (
+          {!isDesktop && (
             <div className="alert alert-warning">
               <span>Browsers cannot bind local TCP sockets. Saved tunnels show copyable OpenSSH CLI commands.</span>
             </div>
@@ -199,93 +213,146 @@ export function TunnelsView({ session, onToast }: TunnelsViewProps) {
           )}
         </section>
 
-        {/* XRDP */}
-        <section className="settings-section">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <MonitorUp size={16} />
-              <h2>XRDP Remote Desktop</h2>
-            </div>
-            <button type="button" className="btn btn-sm" disabled={!session?.connected} onClick={refreshXrdp}>
-              <RefreshCw size={13} /> Check
-            </button>
-          </div>
-          {xrdpInfo && (
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
-              <span className={`badge ${xrdpInfo.installed === 'yes' ? 'badge-dev' : 'badge-staging'}`}>
-                Installed: {xrdpInfo.installed}
-              </span>
-              <span className={`badge ${xrdpInfo.active === 'active' ? 'badge-dev' : 'badge-neutral'}`}>
-                Service: {xrdpInfo.active}
-              </span>
-              <span className="badge badge-neutral">Sessions: {xrdpInfo.desktop}</span>
-            </div>
-          )}
-          <label className="checkbox-row">
-            <input type="checkbox" checked={keepXrdp} onChange={(e) => setKeepXrdp(e.target.checked)} />
-            Keep XRDP service running after disconnect
-          </label>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {xrdpInfo?.installed !== 'yes' && (
-              <button type="button" className="btn btn-warning btn-sm" disabled={!session?.connected} onClick={() => setInstallPreviewOpen(true)}>
-                Preview &amp; Install XRDP
+        {/* XRDP Remote Desktop */}
+        {!isDesktop ? (
+          <section
+            className="settings-section xrdp-disabled-card"
+            aria-disabled="true"
+            data-xrdp-disabled="browser"
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <MonitorUp size={16} />
+                <h2>XRDP Remote Desktop</h2>
+                <span className="badge badge-neutral">
+                  <Lock size={10} /> Desktop &amp; Android Only
+                </span>
+              </div>
+              <button type="button" className="btn btn-sm" disabled>
+                <RefreshCw size={13} /> Check
               </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-success btn-sm"
-              disabled={!session?.connected}
-              onClick={async () => {
-                if (!session) return;
-                try {
-                  await transport.opsSystemdAction(session.sessionId, 'xrdp.service', 'start', session.profile.useSudoForOps);
-                  onToast('Started xrdp.service', 'success');
-                  refreshXrdp();
-                } catch (e) { onToast(String(e), 'error'); }
-              }}
-            >
-              <Play size={13} /> Start
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              disabled={!session?.connected}
-              onClick={async () => {
-                if (!session) return;
-                try {
-                  await transport.opsSystemdAction(session.sessionId, 'xrdp.service', 'stop', session.profile.useSudoForOps);
-                  onToast('Stopped xrdp.service', 'success');
-                  refreshXrdp();
-                } catch (e) { onToast(String(e), 'error'); }
-              }}
-            >
-              <Square size={13} /> Stop
-            </button>
-            <button
-              type="button"
-              className="btn btn-warning btn-sm"
-              disabled={!session?.connected}
-              onClick={async () => {
-                if (!session) return;
-                try {
-                  await transport.opsSystemdAction(session.sessionId, 'xrdp.service', 'restart', session.profile.useSudoForOps);
-                  onToast('Restarted xrdp.service', 'success');
-                  refreshXrdp();
-                } catch (e) { onToast(String(e), 'error'); }
-              }}
-            >
-              <RotateCw size={13} /> Restart
-            </button>
-            <button type="button" className="btn btn-sm" disabled={!session?.connected} onClick={() => downloadRdpFile(33890)}>
-              <Download size={13} /> Download .rdp
-            </button>
-            {transport.isDesktop && (
+            </div>
+            <div className="alert alert-warning">
+              <span>
+                Remote Desktop is not supported in web browsers. Download the EasySSH app for Windows or
+                Android to use Remote Desktop.
+              </span>
+            </div>
+            <label className="checkbox-row">
+              <input type="checkbox" disabled readOnly checked={false} />
+              Keep XRDP service running after disconnect
+            </label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-success btn-sm" disabled>
+                <Play size={13} /> Start
+              </button>
+              <button type="button" className="btn btn-danger btn-sm" disabled>
+                <Square size={13} /> Stop
+              </button>
+              <button type="button" className="btn btn-warning btn-sm" disabled>
+                <RotateCw size={13} /> Restart
+              </button>
+              <button type="button" className="btn btn-primary btn-sm" disabled>
+                <MonitorUp size={13} /> Open Remote Desktop
+              </button>
+            </div>
+          </section>
+        ) : (
+          <section className="settings-section">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <MonitorUp size={16} />
+                <h2>XRDP Remote Desktop</h2>
+              </div>
+              <button type="button" className="btn btn-sm" disabled={!session?.connected || xrdpLoading} onClick={() => void refreshXrdp()}>
+                <RefreshCw size={13} className={xrdpLoading ? 'spin' : undefined} /> Check
+              </button>
+            </div>
+
+            <SkeletonRegion label="Checking XRDP status" busy={xrdpLoading}>
+              {xrdpLoading && !xrdpInfo ? (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <SkeletonBox width={96} height={22} radius={999} />
+                  <SkeletonBox width={110} height={22} radius={999} />
+                  <SkeletonBox width={128} height={22} radius={999} />
+                </div>
+              ) : xrdpInfo ? (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
+                  <span className={`badge ${xrdpInfo.installed === 'yes' ? 'badge-dev' : 'badge-staging'}`}>
+                    Installed: {xrdpInfo.installed}
+                  </span>
+                  <span className={`badge ${xrdpInfo.active === 'active' ? 'badge-dev' : 'badge-neutral'}`}>
+                    Service: {xrdpInfo.active}
+                  </span>
+                  <span className="badge badge-neutral">Sessions: {xrdpInfo.desktop}</span>
+                </div>
+              ) : null}
+            </SkeletonRegion>
+
+            <label className="checkbox-row">
+              <input type="checkbox" checked={keepXrdp} onChange={(e) => setKeepXrdp(e.target.checked)} />
+              Keep XRDP service running after disconnect
+            </label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {xrdpInfo?.installed !== 'yes' && (
+                <button type="button" className="btn btn-warning btn-sm" disabled={!session?.connected} onClick={() => setInstallPreviewOpen(true)}>
+                  Preview &amp; Install XRDP
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-success btn-sm"
+                disabled={!session?.connected}
+                onClick={async () => {
+                  if (!session) return;
+                  try {
+                    await transport.opsSystemdAction(session.sessionId, 'xrdp.service', 'start', session.profile.useSudoForOps);
+                    onToast('Started xrdp.service', 'success');
+                    void refreshXrdp();
+                  } catch (e) { onToast(String(e), 'error'); }
+                }}
+              >
+                <Play size={13} /> Start
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                disabled={!session?.connected}
+                onClick={async () => {
+                  if (!session) return;
+                  try {
+                    await transport.opsSystemdAction(session.sessionId, 'xrdp.service', 'stop', session.profile.useSudoForOps);
+                    onToast('Stopped xrdp.service', 'success');
+                    void refreshXrdp();
+                  } catch (e) { onToast(String(e), 'error'); }
+                }}
+              >
+                <Square size={13} /> Stop
+              </button>
+              <button
+                type="button"
+                className="btn btn-warning btn-sm"
+                disabled={!session?.connected}
+                onClick={async () => {
+                  if (!session) return;
+                  try {
+                    await transport.opsSystemdAction(session.sessionId, 'xrdp.service', 'restart', session.profile.useSudoForOps);
+                    onToast('Restarted xrdp.service', 'success');
+                    void refreshXrdp();
+                  } catch (e) { onToast(String(e), 'error'); }
+                }}
+              >
+                <RotateCw size={13} /> Restart
+              </button>
+              <button type="button" className="btn btn-sm" disabled={!session?.connected} onClick={() => downloadRdpFile(33890)}>
+                <Download size={13} /> Download .rdp
+              </button>
               <button type="button" className="btn btn-primary btn-sm" disabled={!session?.connected} onClick={launchDesktopRdp}>
                 <MonitorUp size={13} /> Launch mstsc.exe
               </button>
-            )}
-          </div>
-        </section>
+            </div>
+          </section>
+        )}
 
         {/* Power Actions */}
         <section className="settings-section">
@@ -354,40 +421,43 @@ export function TunnelsView({ session, onToast }: TunnelsViewProps) {
         </div>
       </Modal>
 
-      {/* Explicit XRDP Install Command Preview Modal (NO silent apt-get!) */}
-      <Modal
-        open={installPreviewOpen}
-        title="Confirm XRDP Installation Command"
-        onClose={() => setInstallPreviewOpen(false)}
-        footer={
-          <>
-            <button type="button" className="btn" autoFocus onClick={() => setInstallPreviewOpen(false)}>Cancel</button>
-            <button
-              type="button"
-              className="btn btn-warning"
-              onClick={async () => {
-                if (!session) return;
-                try {
-                  await transport.opsExecRaw(session.sessionId, INSTALL_XRDP_CMD);
-                  onToast('XRDP installation command finished.', 'success');
+      {/* Desktop-only XRDP Install Preview (runs interactively in Terminal PTY so sudo prompts work!) */}
+      {isDesktop && (
+        <Modal
+          open={installPreviewOpen}
+          title="Confirm Cross-Distro XRDP Installation"
+          onClose={() => setInstallPreviewOpen(false)}
+          width="min(700px, calc(100vw - 32px))"
+          footer={
+            <>
+              <button type="button" className="btn" autoFocus onClick={() => setInstallPreviewOpen(false)}>Cancel</button>
+              <button
+                type="button"
+                className="btn btn-warning"
+                onClick={() => {
+                  if (!session?.connected) return;
+                  if (onExecInTerminal) {
+                    onExecInTerminal(`${XRDP_INSTALL_PTY_SCRIPT}\n`);
+                    onToast('Opened XRDP installer in the interactive Terminal PTY.', 'info');
+                  }
                   setInstallPreviewOpen(false);
-                  refreshXrdp();
-                } catch (e) { onToast(String(e), 'error'); }
-              }}
-            >
-              Run Reviewed Command
-            </button>
-          </>
-        }
-      >
-        <p style={{ margin: 0, fontSize: 12.5 }}>
-          EasySSH never installs system packages silently. Review the exact command before running on{' '}
-          <strong>{session?.profile.host}</strong>:
-        </p>
-        <pre className="mono" style={{ margin: 0, padding: 10, borderRadius: 6, background: 'var(--bg-canvas)', border: '1px solid var(--border)', whiteSpace: 'pre-wrap' }}>
-          {INSTALL_XRDP_CMD}
-        </pre>
-      </Modal>
+                }}
+              >
+                Run in Terminal PTY
+              </button>
+            </>
+          }
+        >
+          <p style={{ margin: 0, fontSize: 12.5 }}>
+            EasySSH never installs system packages silently. This reviewed script runs inside your interactive
+            Terminal PTY on <strong>{session?.profile.host}</strong> so <code>sudo</code> prompts and progress work cleanly
+            across Debian/Ubuntu (<code>apt-get</code>), Fedora/RHEL (<code>dnf</code>/<code>yum</code>), and Arch (<code>pacman</code>):
+          </p>
+          <pre className="mono" style={{ margin: 0, padding: 10, borderRadius: 6, background: 'var(--bg-canvas)', border: '1px solid var(--border)', whiteSpace: 'pre-wrap', fontSize: 11.5, maxHeight: 260, overflow: 'auto' }}>
+            {XRDP_INSTALL_PTY_SCRIPT}
+          </pre>
+        </Modal>
+      )}
 
       {/* Power Action Modal with PROD hostname gate */}
       <Modal

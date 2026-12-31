@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { EnvBadge } from '../components/EnvBadge';
 import { Modal } from '../components/Modal';
+import { SkeletonBox, SkeletonCard, SkeletonRegion } from '../components/Skeleton';
 import type {
   AuthMethod,
   ConnectionProfile,
@@ -35,6 +36,7 @@ interface HostsViewProps {
   profiles: ConnectionProfile[];
   keys: StoredKeySummary[];
   tabs?: TerminalTabSession[];
+  loading?: boolean;
   recycleCount?: number;
   onRefresh: () => Promise<void>;
   onOpenTerminal: (profile: ConnectionProfile, trustHostKey?: boolean) => Promise<OpenSessionResult>;
@@ -72,6 +74,7 @@ export function HostsView({
   profiles,
   keys,
   tabs = [],
+  loading = false,
   recycleCount = 0,
   onRefresh,
   onOpenTerminal,
@@ -372,7 +375,13 @@ export function HostsView({
         </div>
       )}
 
-      {filtered.length === 0 ? (
+      {loading && profiles.length === 0 ? (
+        <SkeletonRegion label="Loading saved SSH hosts" busy className="profile-grid">
+          <SkeletonCard lines={3} />
+          <SkeletonCard lines={3} />
+          <SkeletonCard lines={3} />
+        </SkeletonRegion>
+      ) : filtered.length === 0 ? (
         <div className="empty-state">
           <Server size={32} />
           <div>
@@ -390,7 +399,12 @@ export function HostsView({
         </div>
       ) : (
         <div className="profile-grid">
-          {filtered.map((p) => (
+          {filtered.map((p) => {
+            const profileTabs = tabs.filter((t) => t.profile.id === p.id);
+            const liveTab = profileTabs.find((t) => t.connected);
+            const reconnectingTab = !liveTab ? profileTabs.find((t) => t.reconnecting) : undefined;
+            const disconnectedTab = !liveTab && !reconnectingTab ? profileTabs[0] : undefined;
+            return (
             <article key={p.id} className="card">
               <div className="card-header">
                 <div style={{ minWidth: 0 }}>
@@ -399,6 +413,16 @@ export function HostsView({
                       {p.name}
                     </span>
                     <EnvBadge tag={p.envTag} />
+                    {reconnectingTab && (
+                      <span className="tab-status-pill reconnecting">
+                        {reconnectingTab.reconnectNextInSecs && reconnectingTab.reconnectNextInSecs > 0
+                          ? `Reconnecting (${reconnectingTab.reconnectNextInSecs}s)`
+                          : 'Reconnecting…'}
+                      </span>
+                    )}
+                    {disconnectedTab && (
+                      <span className="tab-status-pill disconnected">Disconnected</span>
+                    )}
                   </h2>
                   <div className="card-meta" style={{ marginTop: 3 }}>
                     {p.username}@{p.host}:{p.port}
@@ -454,8 +478,7 @@ export function HostsView({
                   <Plug size={13} />
                   Connect
                 </button>
-                {onDisconnectProfile &&
-                  tabs.some((t) => t.profile.id === p.id && t.connected) && (
+                {onDisconnectProfile && profileTabs.length > 0 && (
                     <button
                       type="button"
                       className="btn btn-danger btn-sm"
@@ -497,7 +520,8 @@ export function HostsView({
                 </span>
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -932,10 +956,15 @@ export function HostsView({
         }
       >
         {diagBusy && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Loader2 size={16} className="spin" />
-            <span>Probing TCP socket &amp; SSH banner (zero auth attempts — Fail2Ban safe)...</span>
-          </div>
+          <SkeletonRegion label="Probing host diagnostics" busy>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <SkeletonBox width="74%" height={14} />
+              <SkeletonBox width="52%" height={13} />
+              <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                Probing TCP socket &amp; SSH banner (zero auth attempts — Fail2Ban safe)…
+              </span>
+            </div>
+          </SkeletonRegion>
         )}
         {diagResult && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

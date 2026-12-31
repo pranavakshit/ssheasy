@@ -127,7 +127,17 @@ export function TerminalView({
               <span className={`status-dot ${tab.connected ? 'ok' : tab.reconnecting ? 'warn' : 'err'}`} />
               <span className="term-tab-title">{tab.profile.name}</span>
               <EnvBadge tag={tab.profile.envTag} />
-              {tab.rttMs != null && <span className="mono tab-rtt">{tab.rttMs}ms</span>}
+              {tab.connected && tab.rttMs != null && <span className="mono tab-rtt">{tab.rttMs}ms</span>}
+              {!tab.connected && tab.reconnecting && (
+                <span className="tab-status-pill reconnecting">
+                  {tab.reconnectNextInSecs && tab.reconnectNextInSecs > 0
+                    ? `Reconnecting (${tab.reconnectNextInSecs}s)`
+                    : 'Reconnecting…'}
+                </span>
+              )}
+              {!tab.connected && !tab.reconnecting && (
+                <span className="tab-status-pill disconnected">Disconnected</span>
+              )}
               <button
                 type="button"
                 className="btn btn-ghost btn-icon"

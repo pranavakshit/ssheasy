@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
 import { AlertTriangle, Copy, KeyRound, Plus, Send, Trash2, Upload } from 'lucide-react';
 import { Modal } from '../components/Modal';
+import { SkeletonCard, SkeletonRegion } from '../components/Skeleton';
 import type { ConnectionProfile, StoredKeySummary } from '../platform/types';
 import { getTransport } from '../platform/transport';
 
 interface KeysViewProps {
   keys: StoredKeySummary[];
   profiles: ConnectionProfile[];
+  loading?: boolean;
   recycleCount?: number;
   onRefresh: () => Promise<void>;
   onOpenRecycleBin?: () => void;
@@ -16,6 +18,7 @@ interface KeysViewProps {
 export function KeysView({
   keys,
   profiles,
+  loading = false,
   recycleCount = 0,
   onRefresh,
   onOpenRecycleBin,
@@ -130,7 +133,12 @@ export function KeysView({
         </div>
       </div>
 
-      {keys.length === 0 ? (
+      {loading && keys.length === 0 ? (
+        <SkeletonRegion label="Loading SSH keys" busy className="profile-grid">
+          <SkeletonCard lines={2} />
+          <SkeletonCard lines={2} />
+        </SkeletonRegion>
+      ) : keys.length === 0 ? (
         <div className="empty-state">
           <KeyRound size={32} />
           <div>

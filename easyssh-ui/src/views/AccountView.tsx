@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Modal } from '../components/Modal';
+import { SkeletonBox, SkeletonRegion } from '../components/Skeleton';
 import {
   apiFetch,
   buildApiBase,
@@ -96,6 +97,7 @@ export function AccountView({
   // Cloud vault state
   const [syncState, setSyncState] = useState<SyncStateSnapshot>(() => getSyncState());
   const [vaultVersion, setVaultVersion] = useState<number>(0);
+  const [vaultMetaLoading, setVaultMetaLoading] = useState<boolean>(false);
   const [vaultPass, setVaultPass] = useState('');
   const [snapshotCount, setSnapshotCount] = useState<number>(0);
   const [recoveryKeyModal, setRecoveryKeyModal] = useState<string | null>(null);
@@ -128,6 +130,7 @@ export function AccountView({
 
   useEffect(() => {
     if (!auth.accessToken) return;
+    setVaultMetaLoading(true);
     apiFetch(apiBase, '/v1/vault')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -135,7 +138,8 @@ export function AccountView({
         setVaultVersion(data.vault?.version ?? 0);
         setSnapshotCount(Array.isArray(data.snapshots) ? data.snapshots.length : 0);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setVaultMetaLoading(false));
   }, [apiBase, auth.accessToken]);
 
   const copyWithAutoClear = async (text: string, label: string) => {
@@ -607,15 +611,24 @@ export function AccountView({
         <div className="settings-stack">
           <section className="settings-section">
             <h2><CloudUpload size={15} style={{ verticalAlign: -2, marginRight: 6 }} />Automatic Cloud Sync</h2>
-            <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              Auto-syncs on launch, every 30 minutes, on every SSH disconnect, and when exiting.{' '}
-              Cloud version: <strong>v{syncState.cloudVersion || vaultVersion}</strong> · Snapshots:{' '}
-              <strong>{syncState.snapshotCount || snapshotCount}/10</strong>
-              {syncState.lastSyncedAtUtc
-                ? ` · Last synced: ${new Date(syncState.lastSyncedAtUtc).toLocaleString()}`
-                : ''}
-              {!transport.isDesktop && ' · Active session also unlocks live /ws/ssh connections.'}
-            </p>
+            <SkeletonRegion label="Loading cloud vault metadata" busy={vaultMetaLoading && vaultVersion === 0}>
+              {vaultMetaLoading && vaultVersion === 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <SkeletonBox width="72%" height={13} />
+                  <SkeletonBox width="48%" height={12} />
+                </div>
+              ) : (
+                <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                  Auto-syncs on launch, every 30 minutes, on every SSH disconnect, and when exiting.{' '}
+                  Cloud version: <strong>v{syncState.cloudVersion || vaultVersion}</strong> · Snapshots:{' '}
+                  <strong>{syncState.snapshotCount || snapshotCount}/10</strong>
+                  {syncState.lastSyncedAtUtc
+                    ? ` · Last synced: ${new Date(syncState.lastSyncedAtUtc).toLocaleString()}`
+                    : ''}
+                  {!transport.isDesktop && ' · Active session also unlocks live /ws/ssh connections.'}
+                </p>
+              )}
+            </SkeletonRegion>
             {syncState.stage === 'needs_unlock' && (
               <div className="alert alert-warning">
                 <AlertTriangle size={15} />

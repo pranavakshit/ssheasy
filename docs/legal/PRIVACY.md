@@ -1,7 +1,7 @@
 # EasySSH Privacy Policy
 
 **Effective Date:** December 24, 2026  
-**Version:** 1.1.0  
+**Version:** 1.1.1  
 **Service / Product:** EasySSH (`https://easyssh.pranavakshit.in`)  
 **Operator / Data Fiduciary:** Pranav Akshit (Individual Developer), Jammu, Jammu & Kashmir, India  
 **Privacy & Grievance Contact (Grievance Officer):** Pranav Akshit — `pranav@pranavakshit.in`

@@ -65,7 +65,9 @@ export function buildMonitorScript(): string {
     `echo '${SEC_MARK}'; df -B1 -P 2>/dev/null; ` +
     `echo '${SEC_MARK}'; cat /proc/net/dev; ` +
     `echo '${SEC_MARK}'; (ss -tulpn 2>/dev/null || netstat -tulpn 2>/dev/null); ` +
-    `echo '${SEC_MARK}'; (command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null || true)`
+    `echo '${SEC_MARK}'; (command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null || true); ` +
+    `echo '${SEC_MARK}'; uname -m 2>/dev/null || true; ` +
+    `echo '${SEC_MARK}'; who 2>/dev/null | awk '{print $1 " (" $2 ")"}' | paste -sd ', ' - || true`
   );
 }
 
@@ -87,6 +89,24 @@ export function buildXrdpStatusScript(): string {
     `echo "DESKTOP=$(ls /usr/share/xsessions 2>/dev/null | head -n 5 | tr '\\n' ' ')"`
   );
 }
+
+export const XRDP_INSTALL_PTY_SCRIPT = [
+  'if command -v apt-get >/dev/null 2>&1; then',
+  '  sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xrdp xfce4 xfce4-goodies dbus-x11',
+  'elif command -v dnf >/dev/null 2>&1; then',
+  '  sudo dnf install -y epel-release || true; sudo dnf install -y xrdp xfce4-session xfce4-panel xfdesktop xfwm4 xfce4-terminal dbus-x11',
+  'elif command -v yum >/dev/null 2>&1; then',
+  '  sudo yum install -y epel-release || true; sudo yum install -y xrdp xfce4-session xfce4-panel xfdesktop xfwm4 xfce4-terminal dbus-x11',
+  'elif command -v pacman >/dev/null 2>&1; then',
+  '  sudo pacman -Sy --noconfirm xrdp xfce4 xfce4-goodies xorg-server dbus',
+  'else',
+  '  echo "Unsupported package manager — install xrdp and xfce4 manually."',
+  'fi',
+  'if getent group ssl-cert >/dev/null 2>&1; then sudo adduser xrdp ssl-cert || true; fi',
+  'echo "xfce4-session" > ~/.xsession',
+  'if [ -f /etc/xrdp/startwm.sh ]; then sudo sed -i "s/^test -x \\/etc\\/X11\\/Xsession/# test -x \\/etc\\/X11\\/Xsession/" /etc/xrdp/startwm.sh || true; fi',
+  'sudo systemctl enable --now xrdp && systemctl status xrdp --no-pager | head -n 10',
+].join('\n');
 
 export interface MonitorDeltaState {
   prevCpu: Map<string, [number, number]>;
@@ -125,6 +145,8 @@ export function parseMonitorSnapshot(
     net,
     listeningPorts: parseSsTulpn(get(9)),
     gpus: parseNvidiaSmi(get(10)),
+    arch: get(11),
+    loggedUsersDetail: get(12),
   };
 }
 

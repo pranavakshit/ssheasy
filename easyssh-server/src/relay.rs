@@ -352,9 +352,9 @@ pub async fn handle_relay_socket(
         seen_fp: seen_fp.clone(),
     };
     let ssh_cfg = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(300)),
-        keepalive_interval: Some(Duration::from_secs(20)),
-        keepalive_max: 3,
+        inactivity_timeout: None,
+        keepalive_interval: Some(Duration::from_secs(5)),
+        keepalive_max: 2,
         ..Default::default()
     });
 

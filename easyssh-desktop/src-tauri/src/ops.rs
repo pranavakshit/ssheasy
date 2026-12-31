@@ -35,6 +35,10 @@ pub struct MonitorSnapshot {
     pub net: Vec<NetInterfaceStat>,
     pub listening_ports: Vec<ListeningPort>,
     pub gpus: Vec<GpuStat>,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub logged_users_detail: String,
 }
 
 const SEC_MARK: &str = "===EASYSSH_SEP===";
@@ -55,7 +59,9 @@ pub async fn fetch_monitor_snapshot(
         echo '{SEC_MARK}'; df -B1 -P 2>/dev/null; \
         echo '{SEC_MARK}'; cat /proc/net/dev; \
         echo '{SEC_MARK}'; (ss -tulpn 2>/dev/null || netstat -tulpn 2>/dev/null); \
-        echo '{SEC_MARK}'; (command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null || true)"
+        echo '{SEC_MARK}'; (command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null || true); \
+        echo '{SEC_MARK}'; uname -m 2>/dev/null || true; \
+        echo '{SEC_MARK}'; who 2>/dev/null | awk '{{print $1 \" (\" $2 \")\"}}' | paste -sd ', ' - || true"
     );
     let raw = sessions.exec_command(session_id, &script, 12).await?;
     let parts: Vec<&str> = raw.split(SEC_MARK).map(|s| s.trim()).collect();
@@ -96,6 +102,8 @@ pub async fn fetch_monitor_snapshot(
         net,
         listening_ports: parse_ss_tulpn(get(9)),
         gpus: parse_nvidia_smi(get(10)),
+        arch: get(11).to_string(),
+        logged_users_detail: get(12).to_string(),
     })
 }
 

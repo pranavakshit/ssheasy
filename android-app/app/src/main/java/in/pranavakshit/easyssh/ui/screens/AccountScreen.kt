@@ -39,6 +39,7 @@ import `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto
 import `in`.pranavakshit.easyssh.security.QrCodeHelper
 import `in`.pranavakshit.easyssh.ui.AndroidSyncStage
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.components.SkeletonBox
 import `in`.pranavakshit.easyssh.ui.theme.LocalEasySSHColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -421,11 +422,15 @@ fun AccountScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("Signed in as $signedInEmail", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "Mode: $recoveryMode · Vault: v$vaultVersion · Snapshots: $snapshotCount/10 · Status: ${syncStage.name.lowercase()}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            if (syncStage == AndroidSyncStage.SYNCING && vaultVersion == 0L) {
+                                SkeletonBox(modifier = Modifier.fillMaxWidth(0.72f), height = 13.dp)
+                            } else {
+                                Text(
+                                    "Mode: $recoveryMode · Vault: v$vaultVersion · Snapshots: $snapshotCount/10 · Status: ${syncStage.name.lowercase()}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             lastSyncedAtUtc?.let { ts ->
                                 Text(
                                     "Last synced: ${CrossPlatformVaultCrypto.formatAtOffset(ts, CrossPlatformVaultCrypto.currentTzOffsetMinutes(), CrossPlatformVaultCrypto.currentTzName())}",

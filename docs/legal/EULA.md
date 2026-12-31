@@ -1,7 +1,7 @@
 # EasySSH End-User License Agreement (EULA)
 
 **Effective Date:** December 24, 2026  
-**Version:** 1.1.0  
+**Version:** 1.1.1  
 **Product:** EasySSH (Windows Desktop, Web App, and Android App)  
 **Licensor:** Pranav Akshit (Individual Developer), Jammu, Jammu & Kashmir, India  
 **Support Contact:** `pranav@pranavakshit.in`

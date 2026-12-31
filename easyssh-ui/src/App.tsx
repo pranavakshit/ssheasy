@@ -51,6 +51,7 @@ import type {
 import { AccountDeletionScreen } from './components/AccountDeletionScreen';
 import { Modal } from './components/Modal';
 import { RecycleBinModal } from './components/RecycleBinModal';
+import { SkeletonBox, SkeletonCard, SkeletonRegion } from './components/Skeleton';
 import { HostsView } from './views/HostsView';
 import { AccountView } from './views/AccountView';
 import { ContainersView } from './views/ContainersView';
@@ -118,6 +119,7 @@ export function App() {
   const [, setThemeTick] = useState(0);
   const [authState, setAuthStateView] = useState<AuthState>(() => getAuthState());
   const [authChecking, setAuthChecking] = useState(true);
+  const [dataLoading, setDataLoading] = useState(true);
   const [offlineMode, setOfflineMode] = useState(false);
   const [syncState, setSyncState] = useState<SyncStateSnapshot>(() => getSyncState());
   const [conflictBusy, setConflictBusy] = useState(false);
@@ -201,6 +203,7 @@ export function App() {
     const mergedPrefs = { ...pr, themeMode: pr.themeMode || getStoredTheme() };
     setPrefs(mergedPrefs);
     prefsRef.current = mergedPrefs;
+    setDataLoading(false);
     if (!authInitDoneRef.current) {
       authInitDoneRef.current = true;
       try {
@@ -280,6 +283,7 @@ export function App() {
     });
     refresh().catch((e) => {
       pushToast(String(e), 'error');
+      setDataLoading(false);
       setAuthChecking(false);
     });
     const unsubTheme = subscribeThemeChanges(() => setThemeTick((t) => t + 1));
@@ -664,656 +668,8 @@ export function App() {
     if (picked) await handleConfigurePortableDir(picked);
   }, [transport, handleConfigurePortableDir]);
 
-  if (dataDirStatus && dataDirStatus.isPortable && !dataDirStatus.configured) {
-    return (
-      <div
-        style={{
-          height: '100%',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          padding: 24,
-          background: 'var(--bg-canvas)',
-        }}
-      >
-        <div className="settings-section" style={{ width: 'min(540px, 100%)', padding: 28, gap: 16 }}>
-          <div className="brand" style={{ fontSize: 18 }}>
-            <img src="/favicon.svg" alt="" className="brand-mark" style={{ width: 28, height: 28 }} />
-            <span>EasySSH Portable — First Launch</span>
-          </div>
-          <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: 13 }}>
-            Choose a folder where EasySSH Portable will permanently store your DPAPI-encrypted hosts, SSH keys,
-            trusted host keys (TOFU), preferences, and transcripts. This folder path is remembered forever next to
-            the executable — <code>%APPDATA%</code> is never used.
-          </p>
-          <div className="field">
-            <label htmlFor="portable-dir-input">Data Folder Path</label>
-            <div className="input-with-btn">
-              <input
-                id="portable-dir-input"
-                className="input mono"
-                value={portableInput}
-                onChange={(e) => setPortableInput(e.target.value)}
-                spellCheck={false}
-              />
-              <button
-                type="button"
-                className="btn"
-                onClick={async () => {
-                  const picked = await transport.pickDataDir();
-                  if (picked) setPortableInput(picked);
-                }}
-              >
-                <FolderOpen size={15} />
-                Browse…
-              </button>
-            </div>
-          </div>
-          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => handleConfigurePortableDir(dataDirStatus.defaultDir)}
-            >
-              Use Default ({dataDirStatus.defaultDir.split(/[\\/]/).pop() || 'EasySSH-Data'})
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={!portableInput.trim()}
-              onClick={() => handleConfigurePortableDir(portableInput.trim())}
-            >
-              Save &amp; Launch EasySSH
-            </button>
-          </div>
-          <RecycleBinModal
-        open={recycleOpen}
-        items={recycleItems}
-        onClose={() => setRecycleOpen(false)}
-        onRestore={async (item) => {
-          if (item.kind === 'profile') await transport.restoreProfile(item.id);
-          else await transport.restoreKey(item.id);
-          await refresh();
-          pushToast(`Restored "${item.name}".`, 'success');
-        }}
-        onPurge={async (item) => {
-          if (item.kind === 'profile') await transport.purgeProfile(item.id);
-          else await transport.purgeKey(item.id);
-          await refresh();
-          pushToast(`Permanently deleted "${item.name}".`, 'info');
-        }}
-      />
-
-      {syncState.conflict && (() => {
-        const c = syncState.conflict!;
-        const localTimes = formatConflictTimestampLines(c.localSummary);
-        const cloudTimes = formatConflictTimestampLines(c.cloudSummary);
-        const apiBase = buildApiBase(prefs.syncServerUrl);
-        return (
-          <Modal
-            open
-            title="Sync Conflict — Choose Version to Keep"
-            onClose={() => {}}
-            width="min(580px, calc(100vw - 32px))"
-            footer={
-              <>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={conflictBusy}
-                  onClick={async () => {
-                    setConflictBusy(true);
-                    try {
-                      await resolveSyncConflict(apiBase, 'cloud');
-                      pushToast(`Kept cloud version (v${c.cloudVersion}).`, 'success');
-                    } finally {
-                      setConflictBusy(false);
-                    }
-                  }}
-                >
-                  Keep Cloud Version (v{c.cloudVersion})
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={conflictBusy}
-                  onClick={async () => {
-                    setConflictBusy(true);
-                    try {
-                      await resolveSyncConflict(apiBase, 'local');
-                      pushToast('Kept local version and updated cloud.', 'success');
-                    } finally {
-                      setConflictBusy(false);
-                    }
-                  }}
-                >
-                  Keep Local Version
-                </button>
-              </>
-            }
-          >
-            <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-              Your local vault and cloud vault have different contents (different canonical hashes). Select which
-              version to keep:
-            </p>
-            <div style={{ display: 'grid', gap: 10 }}>
-              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
-                <strong>Local Version</strong>
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
-                  {c.localSummary.activeHosts} host(s) · {c.localSummary.activeKeys} key(s) · {c.localSummary.recycleBinCount} in Recycle Bin
-                </div>
-                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
-                  Saved (current local time): {localTimes.currentLocal}
-                </div>
-                {localTimes.originalSaved && (
-                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                    Saved (device timezone): {localTimes.originalSaved}
-                  </div>
-                )}
-              </div>
-              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
-                <strong>Cloud Version (v{c.cloudVersion})</strong>
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
-                  {c.cloudSummary.activeHosts} host(s) · {c.cloudSummary.activeKeys} key(s) · {c.cloudSummary.recycleBinCount} in Recycle Bin
-                </div>
-                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
-                  Uploaded (current local time): {cloudTimes.currentLocal}
-                </div>
-                {cloudTimes.originalSaved && (
-                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                    Uploaded (origin timezone): {cloudTimes.originalSaved}
-                  </div>
-                )}
-              </div>
-            </div>
-          </Modal>
-        );
-      })()}
-
-      <Modal
-        open={exitDialog.open}
-        title="Exiting EasySSH"
-        onClose={() => {
-          if (exitDialog.phase !== 'syncing') {
-            setExitDialog((p) => ({ ...p, open: false }));
-          }
-        }}
-        width="min(420px, calc(100vw - 32px))"
-        footer={
-          exitDialog.phase === 'error' ? (
-            <>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  if (transport.isDesktop) void transport.confirmAppExit();
-                  else setExitDialog((p) => ({ ...p, open: false }));
-                }}
-              >
-                {transport.isDesktop ? 'Exit Anyway' : 'Close'}
-              </button>
-              <button type="button" className="btn btn-primary" onClick={() => void runGracefulExit()}>
-                Retry
-              </button>
-            </>
-          ) : exitDialog.phase === 'done' && !transport.isDesktop ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
-            >
-              Done
-            </button>
-          ) : undefined
-        }
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          {exitDialog.phase === 'syncing' && <Loader2 size={18} className="spin" />}
-          <span style={{ fontSize: 13.5 }}>{exitDialog.message}</span>
-        </div>
-      </Modal>
-
-      <div className="toast-container" aria-live="polite">
-            {toasts.map((t) => (
-              <div key={t.id} className={`toast ${t.kind}`}>
-                <span>{t.message}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (authChecking) {
-    return (
-      <div
-        style={{
-          height: '100%',
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: 12,
-          background: 'var(--bg-canvas)',
-          color: 'var(--text-secondary)',
-          fontSize: 13,
-        }}
-      >
-        <div className="brand" style={{ fontSize: 18 }}>
-          <img src="/favicon.svg" alt="" className="brand-mark" style={{ width: 28, height: 28 }} />
-          <span>EasySSH</span>
-        </div>
-        <span>Restoring session…</span>
-      </div>
-    );
-  }
-
-  if (!authState.accessToken && (!offlineMode || hasResetToken)) {
-    return (
-      <>
-        <AccountView
-          fullScreenGate
-          prefs={prefs}
-          onToast={pushToast}
-          onVaultRestored={refresh}
-          onAuthenticated={() => {
-            setOfflineMode(false);
-            setSection('hosts');
-            refresh().catch(() => {});
-          }}
-          onContinueOffline={
-            transport.isDesktop
-              ? () => {
-                  setOfflineMode(true);
-                  setSection('hosts');
-                }
-              : undefined
-          }
-        />
-        <RecycleBinModal
-        open={recycleOpen}
-        items={recycleItems}
-        onClose={() => setRecycleOpen(false)}
-        onRestore={async (item) => {
-          if (item.kind === 'profile') await transport.restoreProfile(item.id);
-          else await transport.restoreKey(item.id);
-          await refresh();
-          pushToast(`Restored "${item.name}".`, 'success');
-        }}
-        onPurge={async (item) => {
-          if (item.kind === 'profile') await transport.purgeProfile(item.id);
-          else await transport.purgeKey(item.id);
-          await refresh();
-          pushToast(`Permanently deleted "${item.name}".`, 'info');
-        }}
-      />
-
-      {syncState.conflict && (() => {
-        const c = syncState.conflict!;
-        const localTimes = formatConflictTimestampLines(c.localSummary);
-        const cloudTimes = formatConflictTimestampLines(c.cloudSummary);
-        const apiBase = buildApiBase(prefs.syncServerUrl);
-        return (
-          <Modal
-            open
-            title="Sync Conflict — Choose Version to Keep"
-            onClose={() => {}}
-            width="min(580px, calc(100vw - 32px))"
-            footer={
-              <>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={conflictBusy}
-                  onClick={async () => {
-                    setConflictBusy(true);
-                    try {
-                      await resolveSyncConflict(apiBase, 'cloud');
-                      pushToast(`Kept cloud version (v${c.cloudVersion}).`, 'success');
-                    } finally {
-                      setConflictBusy(false);
-                    }
-                  }}
-                >
-                  Keep Cloud Version (v{c.cloudVersion})
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={conflictBusy}
-                  onClick={async () => {
-                    setConflictBusy(true);
-                    try {
-                      await resolveSyncConflict(apiBase, 'local');
-                      pushToast('Kept local version and updated cloud.', 'success');
-                    } finally {
-                      setConflictBusy(false);
-                    }
-                  }}
-                >
-                  Keep Local Version
-                </button>
-              </>
-            }
-          >
-            <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-              Your local vault and cloud vault have different contents (different canonical hashes). Select which
-              version to keep:
-            </p>
-            <div style={{ display: 'grid', gap: 10 }}>
-              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
-                <strong>Local Version</strong>
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
-                  {c.localSummary.activeHosts} host(s) · {c.localSummary.activeKeys} key(s) · {c.localSummary.recycleBinCount} in Recycle Bin
-                </div>
-                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
-                  Saved (current local time): {localTimes.currentLocal}
-                </div>
-                {localTimes.originalSaved && (
-                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                    Saved (device timezone): {localTimes.originalSaved}
-                  </div>
-                )}
-              </div>
-              <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
-                <strong>Cloud Version (v{c.cloudVersion})</strong>
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>
-                  {c.cloudSummary.activeHosts} host(s) · {c.cloudSummary.activeKeys} key(s) · {c.cloudSummary.recycleBinCount} in Recycle Bin
-                </div>
-                <div className="mono" style={{ fontSize: 11.5, marginTop: 6 }}>
-                  Uploaded (current local time): {cloudTimes.currentLocal}
-                </div>
-                {cloudTimes.originalSaved && (
-                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                    Uploaded (origin timezone): {cloudTimes.originalSaved}
-                  </div>
-                )}
-              </div>
-            </div>
-          </Modal>
-        );
-      })()}
-
-      <Modal
-        open={exitDialog.open}
-        title="Exiting EasySSH"
-        onClose={() => {
-          if (exitDialog.phase !== 'syncing') {
-            setExitDialog((p) => ({ ...p, open: false }));
-          }
-        }}
-        width="min(420px, calc(100vw - 32px))"
-        footer={
-          exitDialog.phase === 'error' ? (
-            <>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  if (transport.isDesktop) void transport.confirmAppExit();
-                  else setExitDialog((p) => ({ ...p, open: false }));
-                }}
-              >
-                {transport.isDesktop ? 'Exit Anyway' : 'Close'}
-              </button>
-              <button type="button" className="btn btn-primary" onClick={() => void runGracefulExit()}>
-                Retry
-              </button>
-            </>
-          ) : exitDialog.phase === 'done' && !transport.isDesktop ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setExitDialog((p) => ({ ...p, open: false }))}
-            >
-              Done
-            </button>
-          ) : undefined
-        }
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          {exitDialog.phase === 'syncing' && <Loader2 size={18} className="spin" />}
-          <span style={{ fontSize: 13.5 }}>{exitDialog.message}</span>
-        </div>
-      </Modal>
-
-      <div className="toast-container" aria-live="polite">
-          {toasts.map((t) => (
-            <div key={t.id} className={`toast ${t.kind}`}>
-              <span>{t.message}</span>
-            </div>
-          ))}
-        </div>
-      </>
-    );
-  }
-
-  if (authState.accessToken && authState.user?.deletionScheduledAt) {
-    return (
-      <>
-        <AccountDeletionScreen
-          apiBase={buildApiBase(prefs.syncServerUrl)}
-          user={authState.user}
-          onToast={pushToast}
-          onRestored={() => {
-            refresh().catch(() => {});
-            syncNow(buildApiBase(prefs.syncServerUrl), 'launch').catch(() => {});
-          }}
-        />
-        <div className="toast-container" aria-live="polite">
-          {toasts.map((t) => (
-            <div key={t.id} className={`toast ${t.kind}`}>
-              <span>{t.message}</span>
-            </div>
-          ))}
-        </div>
-      </>
-    );
-  }
-
-  return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <img src="/favicon.svg" alt="" className="brand-mark" />
-          <span>EasySSH</span>
-          <span className={`mode-pill ${transport.isDesktop ? '' : 'relay'}`}>
-            <Shield size={11} />
-            {transport.isDesktop ? 'Direct TCP' : 'Web Relay'}
-          </span>
-        </div>
-        <div className="topbar-right">
-          {authState.accessToken && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              title={syncState.lastSyncedAtUtc ? `Last synced: ${new Date(syncState.lastSyncedAtUtc).toLocaleString()}` : 'Sync cloud vault'}
-              onClick={() => syncNow(buildApiBase(prefs.syncServerUrl), 'manual')}
-            >
-              <RefreshCw size={12} className={syncState.stage === 'syncing' ? 'spin' : undefined} />
-              <span>
-                {syncState.stage === 'syncing'
-                  ? 'Syncing…'
-                  : syncState.stage === 'conflict'
-                    ? 'Conflict'
-                    : syncState.stage === 'error'
-                      ? 'Sync Error'
-                      : 'Synced'}
-              </span>
-            </button>
-          )}
-          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            <Lock size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-            Zero telemetry
-          </span>
-        </div>
-      </header>
-
-      <nav className="sidebar" aria-label="Primary navigation">
-        <div className="nav-group-label">Workspace</div>
-        {navItem('hosts', 'Hosts', Server, String(profiles.length))}
-        {navItem('terminal', 'Terminal', Terminal, tabs.length > 0 ? String(tabs.length) : undefined)}
-        {navItem('sftp', 'SFTP Files', FolderOpen)}
-
-        <div className="nav-group-label">Operations</div>
-        {navItem('monitor', 'Monitor', Activity)}
-        {navItem('containers', 'Containers', Box)}
-        {navItem('tunnels', 'Tunnels & XRDP', Network)}
-        {navItem('snippets', 'Snippets', FileCode2)}
-
-        <div className="nav-group-label">Security</div>
-        {navItem('keys', 'SSH Keys', KeyRound, String(keys.length))}
-        <button
-          type="button"
-          className="nav-item"
-          onClick={() => setRecycleOpen(true)}
-        >
-          <Trash2 size={16} />
-          <span>Recycle Bin</span>
-          {recycleItems.length > 0 && <span className="nav-badge">{recycleItems.length}</span>}
-        </button>
-
-        <div className="sidebar-footer">
-          {navItem('account', 'Account & Sync', UserCircle2)}
-          {navItem('settings', 'Settings', Settings)}
-          <button type="button" className="nav-item" onClick={() => void runGracefulExit()}>
-            <Power size={16} />
-            <span>Exit &amp; Sync</span>
-          </button>
-        </div>
-      </nav>
-
-      <main className="main-content">
-        {section === 'hosts' && (
-          <HostsView
-            profiles={profiles}
-            keys={keys}
-            tabs={tabs}
-            recycleCount={recycleItems.length}
-            onRefresh={refresh}
-            onOpenTerminal={handleOpenTerminal}
-            onDisconnectProfile={handleDisconnectProfile}
-            onOpenRecycleBin={() => setRecycleOpen(true)}
-            onToast={pushToast}
-          />
-        )}
-        <div style={{ display: section === 'terminal' ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-          <TerminalView
-            tabs={tabs}
-            activeSessionId={activeSessionId}
-            profiles={profiles}
-            themeMode={prefs.themeMode}
-            scrollbackLines={prefs.scrollbackLines}
-            sftpPollSecs={prefs.sftpPollSecs}
-            onSelectTab={setActiveSessionId}
-            onCloseTab={handleCloseTab}
-            onReconnectTab={handleReconnectTab}
-            onCancelReconnect={handleCancelReconnect}
-            onOpenProfile={(p) => {
-              handleOpenTerminal(p, false).then((res) => {
-                if (!res.success) {
-                  setSection('hosts');
-                  pushToast(res.error || 'Connection failed', 'error');
-                }
-              });
-            }}
-            onRegisterWriter={registerWriter}
-            onToast={pushToast}
-          />
-        </div>
-        {section === 'sftp' && (
-          <SftpView
-            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
-            pollSecs={prefs.sftpPollSecs}
-            onToast={pushToast}
-          />
-        )}
-        {section === 'monitor' && (
-          <MonitorView
-            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
-            defaultIntervalSecs={prefs.monitorIntervalSecs}
-            onToast={pushToast}
-          />
-        )}
-        {section === 'containers' && (
-          <ContainersView
-            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
-            onExecInTerminal={(cmd) => {
-              const cur = tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0];
-              if (cur?.connected) {
-                transport.terminalWrite(cur.sessionId, cmd).catch(() => {});
-                setSection('terminal');
-              }
-            }}
-            onToast={pushToast}
-          />
-        )}
-        {section === 'tunnels' && (
-          <TunnelsView
-            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
-            onToast={pushToast}
-          />
-        )}
-        {section === 'snippets' && (
-          <SnippetsView
-            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
-            onSendToTerminal={(txt) => {
-              const cur = tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0];
-              if (cur?.connected) {
-                transport.terminalWrite(cur.sessionId, txt).catch(() => {});
-                setSection('terminal');
-              }
-            }}
-            onToast={pushToast}
-          />
-        )}
-        {section === 'keys' && (
-          <KeysView
-            keys={keys}
-            profiles={profiles}
-            recycleCount={recycleItems.length}
-            onRefresh={refresh}
-            onOpenRecycleBin={() => setRecycleOpen(true)}
-            onToast={pushToast}
-          />
-        )}
-        {section === 'account' && (
-          <AccountView
-            prefs={prefs}
-            recycleCount={recycleItems.length}
-            onOpenRecycleBin={() => setRecycleOpen(true)}
-            onToast={pushToast}
-            onVaultRestored={refresh}
-          />
-        )}
-        {section === 'settings' && (
-          <SettingsView
-            prefs={prefs}
-            knownHosts={knownHosts}
-            dataDirStatus={dataDirStatus}
-            onChangeDataDir={handleChangeDataDir}
-            onSavePrefs={handleSavePrefs}
-            onRemoveKnownHost={handleRemoveKnownHost}
-            onThemeChange={handleThemeChange}
-          />
-        )}
-      </main>
-
+  const globalOverlays = (
+    <>
       <RecycleBinModal
         open={recycleOpen}
         items={recycleItems}
@@ -1475,6 +831,354 @@ export function App() {
           </div>
         ))}
       </div>
+    </>
+  );
+
+  if (dataDirStatus && dataDirStatus.isPortable && !dataDirStatus.configured) {
+    return (
+      <div
+        style={{
+          height: '100%',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 24,
+          background: 'var(--bg-canvas)',
+        }}
+      >
+        <div className="settings-section" style={{ width: 'min(540px, 100%)', padding: 28, gap: 16 }}>
+          <div className="brand" style={{ fontSize: 18 }}>
+            <img src="/favicon.svg" alt="" className="brand-mark" style={{ width: 28, height: 28 }} />
+            <span>EasySSH Portable — First Launch</span>
+          </div>
+          <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: 13 }}>
+            Choose a folder where EasySSH Portable will permanently store your DPAPI-encrypted hosts, SSH keys,
+            trusted host keys (TOFU), preferences, and transcripts. This folder path is remembered forever next to
+            the executable — <code>%APPDATA%</code> is never used.
+          </p>
+          <div className="field">
+            <label htmlFor="portable-dir-input">Data Folder Path</label>
+            <div className="input-with-btn">
+              <input
+                id="portable-dir-input"
+                className="input mono"
+                value={portableInput}
+                onChange={(e) => setPortableInput(e.target.value)}
+                spellCheck={false}
+              />
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  const picked = await transport.pickDataDir();
+                  if (picked) setPortableInput(picked);
+                }}
+              >
+                <FolderOpen size={15} />
+                Browse…
+              </button>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => handleConfigurePortableDir(dataDirStatus.defaultDir)}
+            >
+              Use Default ({dataDirStatus.defaultDir.split(/[\\/]/).pop() || 'EasySSH-Data'})
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!portableInput.trim()}
+              onClick={() => handleConfigurePortableDir(portableInput.trim())}
+            >
+              Save &amp; Launch EasySSH
+            </button>
+          </div>
+          {globalOverlays}
+        </div>
+      </div>
+    );
+  }
+
+  if (authChecking) {
+    return (
+      <div
+        style={{
+          height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 18,
+          padding: 24,
+          background: 'var(--bg-canvas)',
+          color: 'var(--text-secondary)',
+          fontSize: 13,
+        }}
+      >
+        <div className="brand" style={{ fontSize: 18 }}>
+          <img src="/favicon.svg" alt="" className="brand-mark" style={{ width: 28, height: 28 }} />
+          <span>EasySSH</span>
+        </div>
+        <SkeletonRegion label="Restoring EasySSH session" busy className="profile-grid">
+          <div style={{ width: 'min(640px, 90vw)', display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 12 }}>
+            <SkeletonCard lines={2} />
+            <SkeletonCard lines={2} />
+          </div>
+          <div style={{ width: 'min(640px, 90vw)', display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12, alignItems: 'center' }}>
+            <SkeletonBox width="48%" height={12} />
+            <span>Restoring session…</span>
+          </div>
+        </SkeletonRegion>
+        {globalOverlays}
+      </div>
+    );
+  }
+
+  if (!authState.accessToken && (!offlineMode || hasResetToken)) {
+    return (
+      <>
+        <AccountView
+          fullScreenGate
+          prefs={prefs}
+          onToast={pushToast}
+          onVaultRestored={refresh}
+          onAuthenticated={() => {
+            setOfflineMode(false);
+            setSection('hosts');
+            refresh().catch(() => {});
+          }}
+          onContinueOffline={
+            transport.isDesktop
+              ? () => {
+                  setOfflineMode(true);
+                  setSection('hosts');
+                }
+              : undefined
+          }
+        />
+        {globalOverlays}
+      </>
+    );
+  }
+
+  if (authState.accessToken && authState.user?.deletionScheduledAt) {
+    return (
+      <>
+        <AccountDeletionScreen
+          apiBase={buildApiBase(prefs.syncServerUrl)}
+          user={authState.user}
+          onToast={pushToast}
+          onRestored={() => {
+            refresh().catch(() => {});
+            syncNow(buildApiBase(prefs.syncServerUrl), 'launch').catch(() => {});
+          }}
+        />
+        {globalOverlays}
+      </>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <img src="/favicon.svg" alt="" className="brand-mark" />
+          <span>EasySSH</span>
+          <span className={`mode-pill ${transport.isDesktop ? '' : 'relay'}`}>
+            <Shield size={11} />
+            {transport.isDesktop ? 'Direct TCP' : 'Web Relay'}
+          </span>
+        </div>
+        <div className="topbar-right">
+          {authState.accessToken && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              title={syncState.lastSyncedAtUtc ? `Last synced: ${new Date(syncState.lastSyncedAtUtc).toLocaleString()}` : 'Sync cloud vault'}
+              onClick={() => syncNow(buildApiBase(prefs.syncServerUrl), 'manual')}
+            >
+              <RefreshCw size={12} className={syncState.stage === 'syncing' ? 'spin' : undefined} />
+              <span>
+                {syncState.stage === 'syncing'
+                  ? 'Syncing…'
+                  : syncState.stage === 'conflict'
+                    ? 'Conflict'
+                    : syncState.stage === 'error'
+                      ? 'Sync Error'
+                      : 'Synced'}
+              </span>
+            </button>
+          )}
+          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            <Lock size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+            Zero telemetry
+          </span>
+        </div>
+      </header>
+
+      <nav className="sidebar" aria-label="Primary navigation">
+        <div className="nav-group-label">Workspace</div>
+        {navItem('hosts', 'Hosts', Server, String(profiles.length))}
+        {navItem('terminal', 'Terminal', Terminal, tabs.length > 0 ? String(tabs.length) : undefined)}
+        {navItem('sftp', 'SFTP Files', FolderOpen)}
+
+        <div className="nav-group-label">Operations</div>
+        {navItem('monitor', 'Monitor', Activity)}
+        {navItem('containers', 'Containers', Box)}
+        {navItem('tunnels', 'Tunnels & XRDP', Network)}
+        {navItem('snippets', 'Snippets', FileCode2)}
+
+        <div className="nav-group-label">Security</div>
+        {navItem('keys', 'SSH Keys', KeyRound, String(keys.length))}
+        <button
+          type="button"
+          className="nav-item"
+          onClick={() => setRecycleOpen(true)}
+        >
+          <Trash2 size={16} />
+          <span>Recycle Bin</span>
+          {recycleItems.length > 0 && <span className="nav-badge">{recycleItems.length}</span>}
+        </button>
+
+        <div className="sidebar-footer">
+          {navItem('account', 'Account & Sync', UserCircle2)}
+          {navItem('settings', 'Settings', Settings)}
+          <button type="button" className="nav-item" onClick={() => void runGracefulExit()}>
+            <Power size={16} />
+            <span>Exit &amp; Sync</span>
+          </button>
+        </div>
+      </nav>
+
+      <main className="main-content">
+        {section === 'hosts' && (
+          <HostsView
+            profiles={profiles}
+            keys={keys}
+            tabs={tabs}
+            loading={dataLoading}
+            recycleCount={recycleItems.length}
+            onRefresh={refresh}
+            onOpenTerminal={handleOpenTerminal}
+            onDisconnectProfile={handleDisconnectProfile}
+            onOpenRecycleBin={() => setRecycleOpen(true)}
+            onToast={pushToast}
+          />
+        )}
+        <div style={{ display: section === 'terminal' ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+          <TerminalView
+            tabs={tabs}
+            activeSessionId={activeSessionId}
+            profiles={profiles}
+            themeMode={prefs.themeMode}
+            scrollbackLines={prefs.scrollbackLines}
+            sftpPollSecs={prefs.sftpPollSecs}
+            onSelectTab={setActiveSessionId}
+            onCloseTab={handleCloseTab}
+            onReconnectTab={handleReconnectTab}
+            onCancelReconnect={handleCancelReconnect}
+            onOpenProfile={(p) => {
+              handleOpenTerminal(p, false).then((res) => {
+                if (!res.success) {
+                  setSection('hosts');
+                  pushToast(res.error || 'Connection failed', 'error');
+                }
+              });
+            }}
+            onRegisterWriter={registerWriter}
+            onToast={pushToast}
+          />
+        </div>
+        {section === 'sftp' && (
+          <SftpView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            pollSecs={prefs.sftpPollSecs}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'monitor' && (
+          <MonitorView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            defaultIntervalSecs={prefs.monitorIntervalSecs}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'containers' && (
+          <ContainersView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            onExecInTerminal={(cmd) => {
+              const cur = tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0];
+              if (cur?.connected) {
+                transport.terminalWrite(cur.sessionId, cmd).catch(() => {});
+                setSection('terminal');
+              }
+            }}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'tunnels' && (
+          <TunnelsView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            onExecInTerminal={(cmd) => {
+              const cur = tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0];
+              if (cur?.connected) {
+                transport.terminalWrite(cur.sessionId, cmd).catch(() => {});
+                setSection('terminal');
+              }
+            }}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'snippets' && (
+          <SnippetsView
+            session={tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0] ?? null}
+            onSendToTerminal={(txt) => {
+              const cur = tabs.find((t) => t.sessionId === activeSessionId) ?? tabs[0];
+              if (cur?.connected) {
+                transport.terminalWrite(cur.sessionId, txt).catch(() => {});
+                setSection('terminal');
+              }
+            }}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'keys' && (
+          <KeysView
+            keys={keys}
+            profiles={profiles}
+            loading={dataLoading}
+            recycleCount={recycleItems.length}
+            onRefresh={refresh}
+            onOpenRecycleBin={() => setRecycleOpen(true)}
+            onToast={pushToast}
+          />
+        )}
+        {section === 'account' && (
+          <AccountView
+            prefs={prefs}
+            recycleCount={recycleItems.length}
+            onOpenRecycleBin={() => setRecycleOpen(true)}
+            onToast={pushToast}
+            onVaultRestored={refresh}
+          />
+        )}
+        {section === 'settings' && (
+          <SettingsView
+            prefs={prefs}
+            knownHosts={knownHosts}
+            dataDirStatus={dataDirStatus}
+            onChangeDataDir={handleChangeDataDir}
+            onSavePrefs={handleSavePrefs}
+            onRemoveKnownHost={handleRemoveKnownHost}
+            onThemeChange={handleThemeChange}
+          />
+        )}
+      </main>
+
+      {globalOverlays}
     </div>
   );
 }

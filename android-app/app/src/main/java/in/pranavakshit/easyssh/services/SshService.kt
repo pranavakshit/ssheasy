@@ -9,6 +9,8 @@ import `in`.pranavakshit.easyssh.security.CryptoManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.connection.channel.direct.LocalPortForwarder
+import net.schmizz.sshj.connection.channel.direct.Parameters
 import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.RemoteResourceInfo
@@ -18,8 +20,12 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.security.PublicKey
 import java.security.Security
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class HandshakeStep(
@@ -40,10 +46,20 @@ class SshService {
         Security.insertProviderAt(BouncyCastleProvider(), 1)
     }
 
+    private data class ActiveForward(
+        val id: String,
+        val localPort: Int,
+        val remoteHost: String,
+        val remotePort: Int,
+        val serverSocket: ServerSocket,
+        val forwarder: LocalPortForwarder,
+    )
+
     private var sshClient: SSHClient? = null
     private var sftpClient: SFTPClient? = null
     private var shellSession: Session? = null
     private var shellChannel: Session.Shell? = null
+    private val activeForwards = ConcurrentHashMap<String, ActiveForward>()
 
     val isConnected: Boolean
         get() = sshClient?.isConnected == true && sshClient?.isAuthenticated == true
@@ -70,8 +86,8 @@ class SshService {
 
         val client = SSHClient()
         client.connectTimeout = 15_000
-        client.timeout = 30_000
-        client.connection.keepAlive.keepAliveInterval = 20
+        client.timeout = 0
+        client.connection.keepAlive.keepAliveInterval = 5
 
         var hostKeyVerified = false
         var rejectedReason: String? = null
@@ -309,7 +325,56 @@ class SshService {
         }
     }
 
+    suspend fun startLocalForward(
+        bindHost: String = "127.0.0.1",
+        localPort: Int = 0,
+        remoteHost: String,
+        remotePort: Int,
+    ): Pair<String, Int> = withContext(Dispatchers.IO) {
+        val client = sshClient ?: throw Exception("Not connected")
+        if (!isConnected) throw Exception("SSH session is not authenticated")
+        activeForwards.values.firstOrNull {
+            it.remoteHost == remoteHost && it.remotePort == remotePort && !it.serverSocket.isClosed
+        }?.let { return@withContext it.id to it.localPort }
+
+        val ss = ServerSocket(localPort, 50, InetAddress.getByName(bindHost))
+        val boundPort = ss.localPort
+        val id = UUID.randomUUID().toString()
+        val params = Parameters(bindHost, boundPort, remoteHost, remotePort)
+        val forwarder = client.newLocalPortForwarder(params, ss)
+        val entry = ActiveForward(id, boundPort, remoteHost, remotePort, ss, forwarder)
+        activeForwards[id] = entry
+
+        Thread({
+            try {
+                forwarder.listen()
+            } catch (_: Exception) {
+                // Expected when socket/forwarder closes
+            } finally {
+                activeForwards.remove(id)
+                runCatching { ss.close() }
+            }
+        }, "easyssh-fwd-$boundPort").apply {
+            isDaemon = true
+            start()
+        }
+        id to boundPort
+    }
+
+    fun stopLocalForward(tunnelId: String) {
+        activeForwards.remove(tunnelId)?.let { entry ->
+            runCatching { entry.forwarder.close() }
+            runCatching { entry.serverSocket.close() }
+        }
+    }
+
+    fun stopAllLocalForwards() {
+        val ids = activeForwards.keys.toList()
+        ids.forEach { stopLocalForward(it) }
+    }
+
     fun disconnect() {
+        stopAllLocalForwards()
         try { shellChannel?.close() } catch (_: Exception) {}
         try { shellSession?.close() } catch (_: Exception) {}
         try { sftpClient?.close() } catch (_: Exception) {}

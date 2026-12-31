@@ -142,4 +142,14 @@ impl AppConfig {
         }
         false
     }
+
+    pub fn is_cors_origin_allowed(&self, origin: &str) -> bool {
+        if self.is_origin_allowed(origin) {
+            return true;
+        }
+        matches!(
+            origin,
+            "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
+        )
+    }
 }

@@ -2,7 +2,19 @@ package `in`.pranavakshit.easyssh.ops
 
 import com.google.gson.JsonParser
 
-data class DiskRow(val fs: String, val mount: String, val total: Long, val used: Long, val pct: Float)
+data class DiskRow(val fs: String, val mount: String, val total: Long, val used: Long, val avail: Long = 0L, val pct: Float)
+data class NetStatRow(val name: String, val rxBytes: Long, val txBytes: Long, val rxRateBps: Double = 0.0, val txRateBps: Double = 0.0)
+data class PortRow(val proto: String, val localAddr: String, val port: Int, val process: String)
+data class GpuRow(val name: String, val utilPct: Float, val vramUsedMb: Long, val vramTotalMb: Long, val tempC: Int, val powerW: Float)
+data class MemDetail(
+    val total: Long = 0L,
+    val used: Long = 0L,
+    val cached: Long = 0L,
+    val buffers: Long = 0L,
+    val available: Long = 0L,
+    val swapTotal: Long = 0L,
+    val swapUsed: Long = 0L,
+)
 data class ProcRow(val pid: Int, val user: String, val cpu: Float, val mem: Float, val cmd: String)
 data class UnitRow(val unit: String, val active: String, val sub: String, val desc: String)
 data class ContainerRow(
@@ -13,6 +25,8 @@ data class ContainerRow(
     val status: String,
     val ports: String,
     val project: String?,
+    val cpuPct: String? = null,
+    val memUsage: String? = null,
 )
 
 data class PostureInfo(
@@ -27,14 +41,41 @@ data class PostureInfo(
 data class MonitorData(
     val osName: String = "",
     val kernel: String = "",
+    val arch: String = "",
     val uptime: String = "",
+    val usersCount: Int = 0,
+    val usersDetail: String = "",
+    val loadAvg: Triple<Float, Float, Float> = Triple(0f, 0f, 0f),
     val cpuPct: Float = 0f,
+    val perCorePct: List<Float> = emptyList(),
     val memUsed: Long = 0L,
     val memTotal: Long = 0L,
+    val memDetail: MemDetail = MemDetail(),
     val disks: List<DiskRow> = emptyList(),
+    val net: List<NetStatRow> = emptyList(),
+    val ports: List<PortRow> = emptyList(),
+    val gpus: List<GpuRow> = emptyList(),
 )
 
 object OpsParsers {
+    val XRDP_INSTALL_PTY_SCRIPT = listOf(
+        "if command -v apt-get >/dev/null 2>&1; then",
+        "  sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xrdp xfce4 xfce4-goodies dbus-x11",
+        "elif command -v dnf >/dev/null 2>&1; then",
+        "  sudo dnf install -y epel-release || true; sudo dnf install -y xrdp xfce4-session xfce4-panel xfdesktop xfwm4 xfce4-terminal dbus-x11",
+        "elif command -v yum >/dev/null 2>&1; then",
+        "  sudo yum install -y epel-release || true; sudo yum install -y xrdp xfce4-session xfce4-panel xfdesktop xfwm4 xfce4-terminal dbus-x11",
+        "elif command -v pacman >/dev/null 2>&1; then",
+        "  sudo pacman -Sy --noconfirm xrdp xfce4 xfce4-goodies xorg-server dbus",
+        "else",
+        "  echo \"Unsupported package manager — install xrdp and xfce4 manually.\"",
+        "fi",
+        "if getent group ssl-cert >/dev/null 2>&1; then sudo adduser xrdp ssl-cert || true; fi",
+        "echo \"xfce4-session\" > ~/.xsession",
+        "if [ -f /etc/xrdp/startwm.sh ]; then sudo sed -i \"s/^test -x \\/etc\\/X11\\/Xsession/# test -x \\/etc\\/X11\\/Xsession/\" /etc/xrdp/startwm.sh || true; fi",
+        "sudo systemctl enable --now xrdp && systemctl status xrdp --no-pager | head -n 10",
+    ).joinToString("\n")
+
     fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
     fun validContainerId(s: String): Boolean = Regex("^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$").matches(s)
     fun validUnit(s: String): Boolean = Regex("^[A-Za-z0-9:_@.-]{1,128}$").matches(s) && !s.startsWith("-")
@@ -47,7 +88,51 @@ object OpsParsers {
         return idle to nums.sum()
     }
 
+    fun parseAllProcStat(raw: String): Map<String, Pair<Long, Long>> {
+        val map = LinkedHashMap<String, Pair<Long, Long>>()
+        raw.lines().forEach { line ->
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("cpu")) return@forEach
+            val p = trimmed.split(Regex("\\s+"))
+            if (p.size < 5) return@forEach
+            val nums = p.drop(1).mapNotNull { it.toLongOrNull() }
+            if (nums.size < 4) return@forEach
+            val idle = nums[3] + (nums.getOrNull(4) ?: 0L)
+            map[p[0]] = idle to nums.sum()
+        }
+        return map
+    }
+
+    fun computeCpuWithCores(prev: Map<String, Pair<Long, Long>>, curr: Map<String, Pair<Long, Long>>): Pair<Float, List<Float>> {
+        fun pct(k: String): Float {
+            val p = prev[k] ?: return 0f
+            val c = curr[k] ?: return 0f
+            val dt = (c.second - p.second).toFloat()
+            val di = (c.first - p.first).coerceAtLeast(0L).toFloat()
+            return if (dt > 0f) ((dt - di) / dt * 100f).coerceIn(0f, 100f) else 0f
+        }
+        val total = pct("cpu")
+        val cores = curr.keys.filter { it.length > 3 && it.startsWith("cpu") }
+            .sortedBy { it.removePrefix("cpu").toIntOrNull() ?: 0 }
+            .map { pct(it) }
+        return total to cores
+    }
+
+    fun parseLoadAvg(raw: String): Triple<Float, Float, Float> {
+        val p = raw.trim().split(Regex("\\s+"))
+        return Triple(
+            p.getOrNull(0)?.toFloatOrNull() ?: 0f,
+            p.getOrNull(1)?.toFloatOrNull() ?: 0f,
+            p.getOrNull(2)?.toFloatOrNull() ?: 0f,
+        )
+    }
+
     fun parseMeminfo(raw: String): Pair<Long, Long> {
+        val m = parseMemDetail(raw)
+        return m.used to m.total
+    }
+
+    fun parseMemDetail(raw: String): MemDetail {
         val kv = mutableMapOf<String, Long>()
         raw.lines().forEach { line ->
             val idx = line.indexOf(':')
@@ -59,7 +144,17 @@ object OpsParsers {
         }
         val total = kv["MemTotal"] ?: 0L
         val avail = kv["MemAvailable"] ?: kv["MemFree"] ?: 0L
-        return (total - avail).coerceAtLeast(0L) to total
+        val swapTotal = kv["SwapTotal"] ?: 0L
+        val swapFree = kv["SwapFree"] ?: 0L
+        return MemDetail(
+            total = total,
+            used = (total - avail).coerceAtLeast(0L),
+            cached = kv["Cached"] ?: 0L,
+            buffers = kv["Buffers"] ?: 0L,
+            available = avail,
+            swapTotal = swapTotal,
+            swapUsed = (swapTotal - swapFree).coerceAtLeast(0L),
+        )
     }
 
     fun parseDf(raw: String): List<DiskRow> = raw.lines().drop(1).mapNotNull { line ->
@@ -68,8 +163,71 @@ object OpsParsers {
         if (p[0] in listOf("tmpfs", "devtmpfs", "overlay", "squashfs")) return@mapNotNull null
         val total = p[1].toLongOrNull() ?: return@mapNotNull null
         val used = p[2].toLongOrNull() ?: return@mapNotNull null
+        val avail = p[3].toLongOrNull() ?: 0L
         val pct = p[4].trimEnd('%').toFloatOrNull() ?: 0f
-        DiskRow(p[0], p[5], total, used, pct)
+        DiskRow(p[0], p[5], total, used, avail, pct)
+    }
+
+    fun parseProcNetDev(
+        raw: String,
+        prev: Map<String, Pair<Long, Long>>,
+        elapsedSecs: Double,
+    ): Pair<List<NetStatRow>, Map<String, Pair<Long, Long>>> {
+        val dt = elapsedSecs.coerceAtLeast(0.05)
+        val curr = LinkedHashMap<String, Pair<Long, Long>>()
+        val out = ArrayList<NetStatRow>()
+        raw.lines().drop(2).forEach { line ->
+            val colon = line.indexOf(':')
+            if (colon < 0) return@forEach
+            val name = line.substring(0, colon).trim()
+            if (name.isEmpty() || name == "lo") return@forEach
+            val cols = line.substring(colon + 1).trim().split(Regex("\\s+")).map { it.toLongOrNull() ?: 0L }
+            if (cols.size < 9) return@forEach
+            val rx = cols[0]
+            val tx = cols[8]
+            curr[name] = rx to tx
+            val p = prev[name]
+            val rxRate = if (p != null) (rx - p.first).coerceAtLeast(0L) / dt else 0.0
+            val txRate = if (p != null) (tx - p.second).coerceAtLeast(0L) / dt else 0.0
+            out.add(NetStatRow(name, rx, tx, rxRate, txRate))
+        }
+        return out.sortedWith(
+            compareByDescending<NetStatRow> { it.rxRateBps + it.txRateBps }
+                .thenByDescending { it.rxBytes + it.txBytes }
+        ) to curr
+    }
+
+    fun parseSsTulpn(raw: String): List<PortRow> {
+        val out = ArrayList<PortRow>()
+        val seen = HashSet<String>()
+        raw.lines().drop(1).forEach { line ->
+            val cols = line.trim().split(Regex("\\s+"))
+            if (cols.size < 5) return@forEach
+            val proto = cols[0].uppercase()
+            val lastColon = cols[4].lastIndexOf(':')
+            if (lastColon < 0) return@forEach
+            val addr = cols[4].substring(0, lastColon)
+            val port = cols[4].substring(lastColon + 1).toIntOrNull() ?: return@forEach
+            val key = "$proto|$addr|$port"
+            if (!seen.add(key)) return@forEach
+            val procRaw = cols.getOrNull(6).orEmpty()
+            val proc = procRaw.split('"').getOrNull(1).orEmpty()
+            out.add(PortRow(proto, addr, port, proc))
+        }
+        return out.sortedWith(compareBy<PortRow> { it.port }.thenBy { it.proto })
+    }
+
+    fun parseNvidiaSmi(raw: String): List<GpuRow> = raw.lines().mapNotNull { line ->
+        val cols = line.split(',').map { it.trim() }
+        if (cols.size < 6) return@mapNotNull null
+        GpuRow(
+            name = cols[0],
+            utilPct = cols[1].toFloatOrNull() ?: 0f,
+            vramUsedMb = cols[2].toLongOrNull() ?: 0L,
+            vramTotalMb = cols[3].toLongOrNull() ?: 0L,
+            tempC = cols[4].toIntOrNull() ?: 0,
+            powerW = cols[5].toFloatOrNull() ?: 0f,
+        )
     }
 
     fun parsePs(raw: String): List<ProcRow> = raw.lines().drop(1).mapNotNull { line ->
@@ -120,5 +278,25 @@ object OpsParsers {
                 project = proj,
             )
         }.getOrNull()
+    }
+
+    fun mergeDockerStats(containers: List<ContainerRow>, statsRaw: String): List<ContainerRow> {
+        if (statsRaw.isBlank()) return containers
+        val statsMap = HashMap<String, Pair<String?, String?>>()
+        statsRaw.lines().forEach { line ->
+            val t = line.trim()
+            if (t.isEmpty()) return@forEach
+            runCatching {
+                val obj = JsonParser.parseString(t).asJsonObject
+                val idOrName = obj.get("ID")?.asString ?: obj.get("Name")?.asString ?: return@runCatching
+                statsMap[idOrName] = obj.get("CPUPerc")?.asString to obj.get("MemUsage")?.asString
+            }
+        }
+        return containers.map { c ->
+            val match = statsMap.entries.firstOrNull { (k, _) ->
+                c.id.startsWith(k) || k.startsWith(c.id) || c.name == k
+            }?.value
+            if (match != null) c.copy(cpuPct = match.first, memUsage = match.second) else c
+        }
     }
 }

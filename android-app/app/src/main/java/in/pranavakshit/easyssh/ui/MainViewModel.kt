@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import `in`.pranavakshit.easyssh.BuildConfig
 import `in`.pranavakshit.easyssh.data.AndroidSyncMeta
 import `in`.pranavakshit.easyssh.data.AppPreferences
 import `in`.pranavakshit.easyssh.data.AuthMethod
@@ -199,6 +200,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _files = MutableStateFlow<List<RemoteResourceInfo>>(emptyList())
     val files = _files.asStateFlow()
+
+    private val _filesLoading = MutableStateFlow(false)
+    val filesLoading = _filesLoading.asStateFlow()
+
+    private val _rdpTunnel = MutableStateFlow<Pair<String, Int>?>(null)
+    val rdpTunnel = _rdpTunnel.asStateFlow()
 
     val terminalBuffer = TerminalBuffer(80, 24, 5000)
     private val ansiParser = AnsiParser(terminalBuffer)
@@ -488,7 +495,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             connectTimeout = 12_000
             readTimeout = 20_000
             setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("X-EasySSH-Client", "easyssh-android/1.1")
+            setRequestProperty("X-EasySSH-Client", "easyssh-android/${BuildConfig.VERSION_NAME}")
             bearer?.let { setRequestProperty("Authorization", "Bearer $it") }
             if (bodyJson != null) {
                 doOutput = true
@@ -1291,10 +1298,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    suspend fun openRdpTunnel(): Int {
+        _rdpTunnel.value?.let { (_, port) -> return port }
+        val (id, port) = sshService.startLocalForward("127.0.0.1", 0, "127.0.0.1", 3389)
+        _rdpTunnel.value = id to port
+        return port
+    }
+
+    fun closeRdpTunnel() {
+        _rdpTunnel.value?.let { (id, _) -> sshService.stopLocalForward(id) }
+        _rdpTunnel.value = null
+    }
+
     private var lastDirSig = ""
 
     fun loadFiles(path: String, silent: Boolean = false) {
         viewModelScope.launch {
+            if (!silent) _filesLoading.value = true
             try {
                 val resolved = if (path == "." || path == "~") {
                     runCatching { sshService.canonicalize(path) }.getOrDefault(path)
@@ -1309,6 +1329,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: Exception) {
                 if (!silent) _connectionError.value = "SFTP list failed: ${e.message}"
+            } finally {
+                if (!silent) _filesLoading.value = false
             }
         }
     }
@@ -1333,6 +1355,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _reconnectAttempt.value = 0
         _reconnectNextInSecs.value = null
         _reconnectExhausted.value = false
+        _rdpTunnel.value = null
+        _filesLoading.value = false
         sshService.disconnect()
         SessionHub.clear()
         runCatching { KeepAliveService.stop(getApplication()) }

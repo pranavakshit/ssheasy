@@ -124,16 +124,46 @@ fun TerminalScreen(viewModel: MainViewModel, onDisconnect: () -> Unit) {
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(activeProfile?.name ?: "Terminal", maxLines = 1)
                         activeProfile?.let { EnvTagBadge(it.envTag) }
-                        rttMs?.let {
-                            Text(
-                                "${it}ms",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                        if (isConnected) {
+                            rttMs?.let {
+                                Text(
+                                    "${it}ms",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        } else if (isReconnecting) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = extra.warning.copy(alpha = 0.18f),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, extra.warning.copy(alpha = 0.6f)),
+                            ) {
+                                Text(
+                                    text = if ((reconnectNextInSecs ?: 0) > 0) "Reconnecting (${reconnectNextInSecs}s)" else "Reconnecting…",
+                                    color = extra.warning,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = extra.danger.copy(alpha = 0.18f),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, extra.danger.copy(alpha = 0.6f)),
+                            ) {
+                                Text(
+                                    text = "Disconnected",
+                                    color = extra.danger,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
                         }
                     }
                 },

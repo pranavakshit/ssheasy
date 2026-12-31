@@ -874,8 +874,36 @@ dialog.modal[open] {
   background: var(--success);
 }
 
+.status-dot.warn {
+  background: var(--warning);
+}
+
 .status-dot.err {
   background: var(--danger);
+}
+
+.tab-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+}
+
+.tab-status-pill.reconnecting {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border: 1px solid color-mix(in oklab, var(--warning) 45%, transparent);
+}
+
+.tab-status-pill.disconnected {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid color-mix(in oklab, var(--danger) 45%, transparent);
 }
 
 .tab-actions {
@@ -997,4 +1025,411 @@ dialog.modal[open] {
   height: 100%;
   border-radius: 999px;
   transition: width 220ms ease;
+}
+
+/* ─── Phase 12: Accessible L→R Skeleton Shimmer ─────────────────────────────── */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skeleton-box {
+  --skeleton-tone: color-mix(in oklab, var(--bg-elevated) 78%, var(--text-muted) 22%);
+  --skeleton-highlight: color-mix(in oklab, var(--bg-elevated) 42%, var(--text-primary) 16%);
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: middle;
+  background-color: var(--skeleton-tone);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton-box::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background-image: linear-gradient(
+      110deg,
+      transparent 15%,
+      var(--skeleton-highlight) 50%,
+      transparent 85%
+    );
+    animation: easyssh-shimmer 1.45s linear infinite;
+  }
+}
+
+@keyframes easyssh-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@media (forced-colors: active) {
+  .skeleton-box {
+    --skeleton-tone: GrayText;
+    --skeleton-highlight: GrayText;
+    forced-color-adjust: none;
+  }
+  .skeleton-box::after {
+    display: none;
+  }
+}
+
+.skeleton-card:hover {
+  border-color: var(--border);
+}
+
+/* ─── Phase 12: Clickable Card / Row Affordance ────────────────────────────── */
+.clickable-card,
+.clickable-row {
+  cursor: pointer;
+}
+
+.clickable-card:focus-visible,
+.clickable-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.clickable-card:hover {
+  border-color: var(--accent);
+  background: var(--bg-elevated);
+}
+
+.clickable-row:hover td {
+  background: var(--bg-hover);
+}
+
+/* ─── Phase 12: Monitor Overview (Win / 07 exact 3-row hierarchy) ──────────── */
+.mon-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mon-kpi-card {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.mon-kpi-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.mon-kpi-value {
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mon-kpi-value.accent {
+  color: var(--accent);
+}
+
+.mon-kpi-value.success {
+  color: var(--success);
+}
+
+.mon-kpi-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mon-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+
+.mon-spark-card {
+  min-height: 178px;
+  justify-content: space-between;
+}
+
+.mon-sparkline-lg {
+  width: 100%;
+  height: 58px;
+  display: block;
+}
+
+.mon-scroll-card {
+  max-height: 330px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mon-scroll-body {
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 4px;
+}
+
+.mon-mem-breakdown {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.mon-mem-breakdown span {
+  display: block;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.mon-port-row {
+  display: grid;
+  grid-template-columns: 44px 66px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  font-size: 12px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.mon-port-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.mon-net-strip {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-muted);
+  margin-bottom: 4px;
+}
+
+.mon-net-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mon-net-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* ─── Phase 12: Processes & Systemd Split (Win / 08 exact layout) ──────────── */
+.ops-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.ops-proc-table-wrap {
+  max-height: 520px;
+  overflow: auto;
+}
+
+.ops-systemd-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ops-systemd-list {
+  max-height: 310px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 4px;
+}
+
+.ops-unit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.ops-unit-row:hover,
+.ops-unit-row.selected {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.ops-journal-pane {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ops-journal-pre {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  max-height: 185px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-secondary);
+}
+
+/* ─── Phase 12: Containers Card Rows + Live Logs (Win / 09 exact layout) ───── */
+.ctr-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ctr-row-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+  flex-wrap: wrap;
+}
+
+.ctr-row-card:hover,
+.ctr-row-card.selected {
+  border-color: var(--accent);
+  background: var(--bg-elevated);
+}
+
+.ctr-row-left {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 220px;
+  flex: 1;
+}
+
+.ctr-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ctr-row-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 560px;
+}
+
+.ctr-row-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ctr-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.ctr-live-logs {
+  margin-top: 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ─── Phase 12: Disabled Browser XRDP Card ─────────────────────────────────── */
+.xrdp-disabled-card {
+  opacity: 0.56;
+  filter: grayscale(0.4);
+  user-select: none;
+}
+
+.xrdp-disabled-card button:disabled,
+.xrdp-disabled-card input:disabled {
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+@media (max-width: 1080px) {
+  .mon-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mon-two-col,
+  .ops-split-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 620px) {
+  .mon-kpi-strip {
+    grid-template-columns: 1fr;
+  }
+  .mon-mem-breakdown {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }

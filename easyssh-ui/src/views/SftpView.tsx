@@ -16,6 +16,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { Modal } from '../components/Modal';
+import { SkeletonBox, SkeletonRegion, SkeletonRows } from '../components/Skeleton';
 import type { RemoteFileEntry, TerminalTabSession } from '../platform/types';
 import { getTransport } from '../platform/transport';
 
@@ -85,6 +86,7 @@ export function SftpView({ session, pollSecs = 3, compact = false, onToast }: Sf
   const [chmodOctal, setChmodOctal] = useState('644');
   const [editorTarget, setEditorTarget] = useState<RemoteFileEntry | null>(null);
   const [editorText, setEditorText] = useState('');
+  const [editorLoading, setEditorLoading] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -186,12 +188,17 @@ export function SftpView({ session, pollSecs = 3, compact = false, onToast }: Sf
 
   const openEditor = async (entry: RemoteFileEntry) => {
     if (!session?.connected) return;
+    setEditorTarget(entry);
+    setEditorText('');
+    setEditorLoading(true);
     try {
       const content = await transport.sftpReadText(session.sessionId, entry.path);
-      setEditorTarget(entry);
       setEditorText(content);
     } catch (err) {
       onToast(String(err), 'error');
+      setEditorTarget(null);
+    } finally {
+      setEditorLoading(false);
     }
   };
 
@@ -341,7 +348,10 @@ export function SftpView({ session, pollSecs = 3, compact = false, onToast }: Sf
             </tr>
           </thead>
           <tbody>
-            {filtered.map((entry) => (
+            {loading && entries.length === 0 ? (
+              <SkeletonRows count={7} columns={compact ? 3 : 4} />
+            ) : (
+              filtered.map((entry) => (
               <tr key={entry.path}>
                 <td>
                   <button
@@ -406,8 +416,9 @@ export function SftpView({ session, pollSecs = 3, compact = false, onToast }: Sf
                   </div>
                 </td>
               </tr>
-            ))}
-            {filtered.length === 0 && (
+            ))
+            )}
+            {!(loading && entries.length === 0) && filtered.length === 0 && (
               <tr>
                 <td colSpan={compact ? 3 : 4} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 24 }}>
                   Empty directory (drop files here to upload)
@@ -614,13 +625,26 @@ export function SftpView({ session, pollSecs = 3, compact = false, onToast }: Sf
           </>
         }
       >
-        <textarea
-          className="textarea mono"
-          style={{ minHeight: 380, fontSize: 12.5, lineHeight: 1.45 }}
-          value={editorText}
-          onChange={(e) => setEditorText(e.target.value)}
-          spellCheck={false}
-        />
+        <SkeletonRegion label="Loading remote file contents" busy={editorLoading}>
+          {editorLoading ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minHeight: 240, padding: 8 }}>
+              <SkeletonBox width="88%" height={13} />
+              <SkeletonBox width="72%" height={13} />
+              <SkeletonBox width="94%" height={13} />
+              <SkeletonBox width="60%" height={13} />
+              <SkeletonBox width="82%" height={13} />
+              <SkeletonBox width="54%" height={13} />
+            </div>
+          ) : (
+            <textarea
+              className="textarea mono"
+              style={{ minHeight: 380, fontSize: 12.5, lineHeight: 1.45 }}
+              value={editorText}
+              onChange={(e) => setEditorText(e.target.value)}
+              spellCheck={false}
+            />
+          )}
+        </SkeletonRegion>
       </Modal>
     </div>
   );

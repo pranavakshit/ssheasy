@@ -7,7 +7,7 @@ mod relay;
 
 use axum::{
     extract::{ConnectInfo, Request, State, WebSocketUpgrade},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -185,6 +185,60 @@ fn require_user(state: &AppState, headers: &HeaderMap) -> Result<JwtClaims, (Sta
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Missing bearer token" }))))?;
     verify_jwt(&tok, &state.cfg.jwt_secret)
         .map_err(|e| (StatusCode::UNAUTHORIZED, Json(json!({ "error": e }))))
+}
+
+async fn cors_mw(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let allowed = origin
+        .as_deref()
+        .map(|o| state.cfg.is_cors_origin_allowed(o))
+        .unwrap_or(false);
+
+    if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        let h = resp.headers_mut();
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        if allowed {
+            if let Some(o) = origin.as_deref().and_then(|s| HeaderValue::from_str(s).ok()) {
+                h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+                h.insert(
+                    header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                    HeaderValue::from_static("true"),
+                );
+                h.insert(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+                );
+                h.insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static("Authorization, Content-Type, X-EasySSH-Client"),
+                );
+                h.insert(
+                    header::ACCESS_CONTROL_MAX_AGE,
+                    HeaderValue::from_static("86400"),
+                );
+            }
+        }
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.append(header::VARY, HeaderValue::from_static("Origin"));
+    if allowed {
+        if let Some(o) = origin.as_deref().and_then(|s| HeaderValue::from_str(s).ok()) {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                HeaderValue::from_static("true"),
+            );
+        }
+    }
+    resp
 }
 
 async fn security_headers_mw(req: Request, next: Next) -> Response {
@@ -949,7 +1003,7 @@ fn build_router(state: AppState) -> Router {
     let static_svc = ServeDir::new(&state.cfg.static_dir).fallback(ServeFile::new(index_file));
 
     Router::new()
-        .route("/healthz", get(|| async { Json(HealthResp { status: "ok", version: "1.1.0" }) }))
+        .route("/healthz", get(|| async { Json(HealthResp { status: "ok", version: env!("CARGO_PKG_VERSION") }) }))
         .route("/privacy", get(|| async { Html(legal::privacy_html()) }))
         .route("/eula", get(|| async { Html(legal::eula_html()) }))
         .route("/tnc", get(|| async { Html(legal::terms_html()) }))
@@ -974,6 +1028,7 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/vault", get(get_vault).put(put_vault).delete(delete_vault_handler))
         .route("/v1/vault/recovery-mode", put(switch_recovery_mode))
         .fallback_service(static_svc)
+        .layer(middleware::from_fn_with_state(state.clone(), cors_mw))
         .layer(middleware::from_fn(security_headers_mw))
         .with_state(state)
 }
@@ -1074,6 +1129,74 @@ mod tests {
         let _ = db.schedule_account_deletion(&u.id, -1).unwrap();
         assert_eq!(db.hard_delete_expired_accounts().unwrap(), 1);
         assert!(db.get_user_by_id(&u.id).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allows_tauri_and_denies_unknown_origin() {
+        use tower::ServiceExt;
+        let dir = std::env::temp_dir().join(format!("easyssh_cors_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = AppConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            data_dir: dir.clone(),
+            static_dir: dir.clone(),
+            allowed_origin: "https://easyssh.pranavakshit.in".into(),
+            public_base_url: "https://easyssh.pranavakshit.in".into(),
+            allow_dev_origin: false,
+            cookie_secure: true,
+            jwt_secret: zeroize::Zeroizing::new(b"01234567890123456789012345678901".to_vec()),
+            recovery_kms_key: zeroize::Zeroizing::new([1u8; 32]),
+            totp_enc_key: zeroize::Zeroizing::new([2u8; 32]),
+            smtp: None,
+        };
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let app = build_router(AppState {
+            cfg,
+            db,
+            limiter: RateLimiter::default(),
+            relay_counter: RelayCounter::default(),
+        });
+
+        for allowed_origin in [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "https://easyssh.pranavakshit.in",
+        ] {
+            let req = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/v1/auth/login")
+                .header(header::ORIGIN, allowed_origin)
+                .header("access-control-request-method", "POST")
+                .header("access-control-request-headers", "content-type, x-easyssh-client")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some(allowed_origin)
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("true")
+            );
+        }
+
+        let evil = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/auth/login")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let evil_resp = app.oneshot(evil).await.unwrap();
+        assert_eq!(evil_resp.status(), StatusCode::NO_CONTENT);
+        assert!(evil_resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -34,7 +34,8 @@ function isDesktopTauri(): boolean {
 }
 
 export function clientHeaderValue(): string {
-  return isDesktopTauri() ? 'easyssh-desktop/1.1' : 'easyssh-ui/1.1';
+  const version = typeof __EASYSSH_VERSION__ === 'string' ? __EASYSSH_VERSION__ : '1.1.1';
+  return isDesktopTauri() ? `easyssh-desktop/${version}` : `easyssh-ui/${version}`;
 }
 
 async function desktopGetTokens(): Promise<TauriTokens> {
@@ -141,7 +142,11 @@ export function subscribeAuth(listener: (s: AuthState) => void): () => void {
 export function buildApiBase(syncServerUrl: string): string {
   const clean = syncServerUrl.trim().replace(/\/+$/, '');
   if (clean) return clean;
-  if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+  if (
+    !isDesktopTauri() &&
+    typeof window !== 'undefined' &&
+    window.location.protocol.startsWith('http')
+  ) {
     return window.location.origin;
   }
   return 'https://easyssh.pranavakshit.in';

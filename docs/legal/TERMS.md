@@ -1,7 +1,7 @@
 # EasySSH Terms and Conditions
 
 **Effective Date:** December 24, 2026  
-**Version:** 1.1.0  
+**Version:** 1.1.1  
 **Service URL:** `https://easyssh.pranavakshit.in`  
 **Operator:** Pranav Akshit (Individual Developer), Jammu, Jammu & Kashmir, India  
 **Contact:** `pranav@pranavakshit.in`

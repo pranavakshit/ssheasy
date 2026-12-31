@@ -2,7 +2,6 @@ import { apiFetch, buildApiBase, buildWsRelayUrl, getAccessToken } from './authS
 import {
   buildMonitorScript,
   buildSecurityPostureScript,
-  buildXrdpStatusScript,
   mergeDockerStats,
   opsCmd,
   parseDockerPsJson,
@@ -1133,8 +1132,10 @@ function createWebTransport(): EasySshTransport {
       const args = action === 'reboot' ? ['shutdown', '-r', 'now'] : ['shutdown', '-h', 'now'];
       return sendExec(sessionId, opsCmd(useSudo, args), 10000);
     },
-    async opsXrdpStatus(sessionId) {
-      return sendExec(sessionId, buildXrdpStatusScript(), 10000);
+    async opsXrdpStatus() {
+      throw new Error(
+        'Remote Desktop is not supported in web browsers. Download the EasySSH app for Windows or Android to use Remote Desktop.',
+      );
     },
     async opsExecRaw(sessionId, command) {
       return sendExec(sessionId, command, 25000);
@@ -1147,7 +1148,9 @@ function createWebTransport(): EasySshTransport {
       return [];
     },
     async launchMstsc() {
-      throw new Error('Download the .rdp file on Web or use EasySSH Desktop to launch mstsc.exe.');
+      throw new Error(
+        'Remote Desktop is not supported in web browsers. Download the EasySSH app for Windows or Android to use Remote Desktop.',
+      );
     },
     async vaultGenerateRecoveryKey() {
       return generateRecoveryKey();

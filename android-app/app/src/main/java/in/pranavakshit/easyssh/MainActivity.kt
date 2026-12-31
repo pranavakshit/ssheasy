@@ -41,6 +41,8 @@ import `in`.pranavakshit.easyssh.data.ConnectionProfile
 import `in`.pranavakshit.easyssh.security.CrossPlatformVaultCrypto
 import `in`.pranavakshit.easyssh.ui.AndroidSyncStage
 import `in`.pranavakshit.easyssh.ui.MainViewModel
+import `in`.pranavakshit.easyssh.ui.components.SkeletonBox
+import `in`.pranavakshit.easyssh.ui.components.SkeletonCard
 import `in`.pranavakshit.easyssh.ui.screens.AccountScreen
 import `in`.pranavakshit.easyssh.ui.screens.ContainersScreen
 import `in`.pranavakshit.easyssh.ui.screens.ExplorerScreen
@@ -141,12 +143,16 @@ fun AppNavigation(viewModel: MainViewModel, onPickKey: ((String) -> Unit) -> Uni
 
     if (authChecking && !isConnected) {
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().padding(24.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            CircularProgressIndicator()
-            Spacer(Modifier.height(12.dp))
+            Text("EasySSH", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(16.dp))
+            SkeletonCard(lines = 3, modifier = Modifier.widthIn(max = 380.dp))
+            Spacer(Modifier.height(10.dp))
+            SkeletonBox(width = 160.dp, height = 12.dp)
+            Spacer(Modifier.height(8.dp))
             Text("Restoring session…", style = MaterialTheme.typography.bodyMedium)
         }
         return
