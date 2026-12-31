@@ -58,20 +58,47 @@ class ProfileManager(context: Context) {
 
         var migrated = currentJson == null && parsed.isNotEmpty()
         val sanitized = parsed.map { raw ->
-            val normTag = EnvTags.normalizeTag(raw.envTag)
-            val p = if (normTag != raw.envTag) {
+            @Suppress("USELESS_ELVIS")
+            val normTag = EnvTags.normalizeTag(raw.envTag ?: "none")
+            @Suppress("USELESS_ELVIS")
+            val safeRd = raw.remoteDesktop ?: RemoteDesktopPrefs()
+            @Suppress("USELESS_ELVIS")
+            val safeAuth = raw.authMethod ?: AuthMethod.PRIVATE_KEY
+            val safeEncPw = if (!raw.passphrase.isNullOrEmpty() && raw.encryptedPassphrase.isNullOrEmpty()) {
                 migrated = true
-                raw.copy(envTag = normTag)
-            } else raw
-            if (!p.passphrase.isNullOrEmpty() && p.encryptedPassphrase.isEmpty()) {
-                migrated = true
-                p.copy(encryptedPassphrase = CryptoManager.encrypt(p.passphrase), passphrase = null)
-            } else if (p.passphrase != null) {
-                migrated = true
-                p.copy(passphrase = null)
+                CryptoManager.encrypt(raw.passphrase)
             } else {
-                p
+                raw.encryptedPassphrase ?: ""
             }
+            if (normTag != raw.envTag || raw.passphrase != null || raw.remoteDesktop == null) {
+                migrated = true
+            }
+            ConnectionProfile(
+                id = raw.id ?: java.util.UUID.randomUUID().toString(),
+                name = raw.name ?: "Host",
+                host = raw.host ?: "",
+                port = if (raw.port in 1..65535) raw.port else 22,
+                username = raw.username ?: "ubuntu",
+                authMethod = safeAuth,
+                keyId = raw.keyId,
+                keyFilePath = raw.keyFilePath ?: "",
+                encryptedPassword = raw.encryptedPassword ?: "",
+                encryptedPassphrase = safeEncPw,
+                passphrase = null,
+                group = raw.group ?: "",
+                envTag = normTag,
+                notes = raw.notes ?: "",
+                jumpHostId = raw.jumpHostId,
+                useSudoForOps = raw.useSudoForOps,
+                macAddress = raw.macAddress,
+                keepXrdpRunning = raw.keepXrdpRunning,
+                remoteDesktop = safeRd,
+                lastConnected = raw.lastConnected,
+                updatedAt = if (raw.updatedAt > 0L) raw.updatedAt else System.currentTimeMillis(),
+                deleted = raw.deleted,
+                deletedAt = raw.deletedAt,
+                purged = raw.purged,
+            )
         }
         backingList = pruneExpired(sanitized)
         publishFlows()

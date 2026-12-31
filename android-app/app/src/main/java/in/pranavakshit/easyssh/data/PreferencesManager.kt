@@ -38,10 +38,22 @@ class PreferencesManager(context: Context) {
     private fun load(): AppPreferences {
         val raw = prefs.getString("app_prefs", null) ?: return AppPreferences()
         val parsed = runCatching { gson.fromJson(raw, AppPreferences::class.java) }.getOrNull() ?: return AppPreferences()
-        return parsed.copy(
-            syncServerUrl = parsed.syncServerUrl.ifBlank { "https://api.pranavakshit.in/easyssh" },
+        @Suppress("USELESS_ELVIS")
+        return AppPreferences(
+            themeMode = parsed.themeMode ?: ThemeMode.SYSTEM,
+            scrollbackLines = if (parsed.scrollbackLines > 0) parsed.scrollbackLines else 10_000,
+            monitorIntervalSecs = if (parsed.monitorIntervalSecs > 0) parsed.monitorIntervalSecs else 2,
+            sftpPollSecs = if (parsed.sftpPollSecs > 0) parsed.sftpPollSecs else 3,
+            clipboardClearSecs = parsed.clipboardClearSecs.coerceAtLeast(0),
+            syncServerUrl = (parsed.syncServerUrl ?: "").ifBlank { "https://api.pranavakshit.in/easyssh" },
+            biometricLockEnabled = parsed.biometricLockEnabled,
+            appLockTimeoutSecs = parsed.appLockTimeoutSecs.coerceAtLeast(0),
+            autoDisconnectMins = parsed.autoDisconnectMins.coerceAtLeast(0),
+            flagSecureEnabled = parsed.flagSecureEnabled,
             customEnvTags = parsed.customEnvTags ?: emptyList(),
             remoteDesktopDefaults = parsed.remoteDesktopDefaults ?: RemoteDesktopPrefs(),
+            acceptedLegalVersion = parsed.acceptedLegalVersion,
+            keepScreenAwakeTerminal = parsed.keepScreenAwakeTerminal,
         )
     }
 
