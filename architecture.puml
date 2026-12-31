@@ -10,21 +10,21 @@ actor "Web Browser User" as user_web
 actor "Android User" as user_android
 actor "Android Auto\nHead Unit" as car_unit
 
-package "Shared Core & Frontend (v1.1.0)" {
+package "Shared Core & Frontend (v1.1.1)" {
   component "easyssh-core (Rust)\nModels (30d Tombstones), ShellQuote, SSRF,\nParsers, TOFU, Argon2id/AES-GCM,\nCanonical Timestamp-Free Vault Hash" as core_lib
-  component "easyssh-ui (React + TS + Vite)\nauthStore, Auto-Sync Engine (Launch/30m/Disconnect/Exit),\nRecycle Bin (30d), Conflict Prompt, 30d Deletion Countdown,\nRed Disconnect, qrcode.react 2FA QR, opsCommands,\nvaultCrypto, xterm.js, SFTP, Monitor, Docker, Account" as ui_shared
+  component "easyssh-ui (React + TS + Vite)\nauthStore (Vite __EASYSSH_VERSION__ & Desktop API guard),\nAuto-Sync Engine, Global Overlays Across All Root Views,\nWin 07/08/09 Monitor & Containers w/ Click Overlays,\nDisabled Browser XRDP Card, L->R Skeletons,\nReconnecting (Xs) / Disconnected Pills, xterm.js, SFTP" as ui_shared
   database "Browser IndexedDB (Web)\nNon-extractable WebCrypto Key\n& Encrypted Vault Cache" as web_idb
 }
 
-package "Windows Native Client (easyssh-desktop)" {
-  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops, vault_* & auth_* IPC,\nRecycle Bin (30d), CloseRequested Sync Modal, Portable Picker" as desktop_tauri
+package "Windows Native Client (easyssh-desktop v1.1.1)" {
+  component "Tauri v2 Host (Rust)\nrussh PTY (5s x 2 keepalive) / SFTP / Tunnels / Ops,\nvault_* & auth_* IPC, Recycle Bin (30d),\nCloseRequested Sync Modal, Portable Picker" as desktop_tauri
   database "Windows DPAPI\nvault_local.json, sync secret,\nrefresh & 2FA trust tokens" as dpapi
   component "mstsc.exe\n(Loopback Tunnel)" as mstsc
   artifact "Offline .easyssh\nEncrypted Backup" as offline_file
 }
 
-package "Android Native Client (in.pranavakshit.easyssh v1.1.0 / vc=2)" {
-  component "Compose App (Kotlin, R8 Release)\nAuto-Sync, 30d Recycle Bin, Conflict & Deletion UI,\nBack->Hosts 4-Option Exit, Red Disconnect, Canvas Terminal,\nSFTP, Monitor, Docker, ZXing QR, SAF .easyssh, FLAG_SECURE" as android_app
+package "Android Native Client (in.pranavakshit.easyssh v1.1.1 / vc=3)" {
+  component "Compose App (Kotlin, R8 Release)\nAuto-Sync, 30d Recycle Bin, SSHJ 5s Keepalive,\nSSHJ Local Forward (:0 -> :3389 for rdp://),\nMonitor (Net/Ports/Journal) & Containers w/ Overlays,\nL->R Shimmer Skeletons, Reconnecting (Xs) / Disconnected,\nBack->Hosts 4-Option Exit, Canvas Terminal, SFTP, ZXing QR" as android_app
   database "Android Keystore\nAES-256-GCM (creds, keys,\nsync secret, RT & 2FA trust)" as keystore
   component "KeepAliveService\n(Foreground Notification)" as keepalive
   component "EasySshCarAppService\n(androidx.car.app Read-Only)" as auto_svc
@@ -35,8 +35,8 @@ cloud "Cloudflare (Proxied TLS)" as cf
 
 node "Oracle VM — /opt/easyssh (aarch64)" {
   component "Nginx Reverse Proxy\nCertbot TLS, Real-IP, Single Headers,\nStrict CSP (script-src 'self'), WS no-log" as nginx_edge
-  component "easyssh-server (Rust axum v1.1.0)\nNon-root UID 10001, read_only,\n127.0.0.1:8088" as server_axum
-  component "Relay (/ws/ssh + /v1/relay/diagnose)\nrussh + russh-sftp (8 MB cap)\nSSRF-guarded public IP" as ws_relay
+  component "easyssh-server (Rust axum v1.1.1)\nStrict Tauri/Origin CORS + OPTIONS 204,\nenv!(CARGO_PKG_VERSION), Non-root UID 10001,\nread_only, 127.0.0.1:8088" as server_axum
+  component "Relay (/ws/ssh + /v1/relay/diagnose)\nrussh (5s x 2 keepalive) + russh-sftp (8 MB cap)\nSSRF-guarded public IP" as ws_relay
   artifact "Static Web UI\n(easyssh-ui/dist + theme-init.js)" as static_ui
   artifact "Legal & Deletion HTML\n/privacy /eula /tnc /account/delete" as legal_pages
   component "Sync / Auth / 2FA API\n/v1/* (Dual-Mode, TOTP + 30d Trust,\n30d Scheduled Account Deletion,\nCancel Deletion & Hourly Purge)" as api_sync
