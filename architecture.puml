@@ -5,50 +5,52 @@ skinparam componentStyle uml2
 skinparam shadowing false
 skinparam packageStyle rectangle
 
-actor "Windows User" as user_win
+actor "Windows 10/11 User" as user_win
+actor "Linux / ChromeOS\nUser" as user_linux
 actor "Web Browser User" as user_web
-actor "Android User" as user_android
+actor "Android / TV / DeX\nUser" as user_android
 actor "Android Auto\nHead Unit" as car_unit
 
-package "Shared Core & Frontend (v1.1.1)" {
-  component "easyssh-core (Rust)\nModels (30d Tombstones), ShellQuote, SSRF,\nParsers, TOFU, Argon2id/AES-GCM,\nCanonical Timestamp-Free Vault Hash" as core_lib
-  component "easyssh-ui (React + TS + Vite)\nauthStore (Vite __EASYSSH_VERSION__ & Desktop API guard),\nAuto-Sync Engine, Global Overlays Across All Root Views,\nWin 07/08/09 Monitor & Containers w/ Click Overlays,\nDisabled Browser XRDP Card, L->R Skeletons,\nReconnecting (Xs) / Disconnected Pills, xterm.js, SFTP" as ui_shared
+package "Shared Core & Frontend (v2.0.0)" {
+  component "easyssh-core (Rust)\nModels (180d Archive, CustomTagColor 8 Swatches,\nNONE Default, RemoteDesktopPrefs), ShellQuote,\nSSRF, Parsers, TOFU, Argon2id/AES-GCM,\nCanonical Vault Hash (EASYSSH-CUSTOM-TAGS-V1)" as core_lib
+  component "easyssh-ui (React + TS + Vite)\nauthStore (api.pranavakshit.in/easyssh),\n1-Click Cross-OS RD + VncViewerView (@novnc/novnc),\nEnvTagDropdown (8 Unique Swatches, Delete->NONE),\nAppLockScreen (Opt-In) + 5m Web Auto-Logout,\nIdle Auto-Disconnect (5m-8h/Never), QuickSwitcher (Ctrl+K),\nClipboardHistoryDrawer, LegalUpdateModal, 180d Archive,\nDisabled Browser RD Card, Win 07/08/09 Overlays, Skeletons" as ui_shared
   database "Browser IndexedDB (Web)\nNon-extractable WebCrypto Key\n& Encrypted Vault Cache" as web_idb
 }
 
-package "Windows Native Client (easyssh-desktop v1.1.1)" {
-  component "Tauri v2 Host (Rust)\nrussh PTY (5s x 2 keepalive) / SFTP / Tunnels / Ops,\nvault_* & auth_* IPC, Recycle Bin (30d),\nCloseRequested Sync Modal, Portable Picker" as desktop_tauri
-  database "Windows DPAPI\nvault_local.json, sync secret,\nrefresh & 2FA trust tokens" as dpapi
-  component "mstsc.exe\n(Loopback Tunnel)" as mstsc
+package "Windows & Linux Native Clients (easyssh-desktop v2.0.0)" {
+  component "Tauri v2 Host (Rust)\nrussh PTY/SFTP/Tunnels/Ops, ops.rs Cross-OS RD Probe,\nLoopback Auth vnc_bridge.rs (256-bit token),\napp_lock.rs (UserConsentVerifier + webauthn.dll / Polkit),\n180d Recycle Bin/Archive, Custom Tags, Portable Picker" as desktop_tauri
+  database "Windows DPAPI / OS Store\nvault_local.json, sync secret,\nrefresh & 2FA trust tokens" as dpapi
+  component "mstsc.exe / xfreerdp3\n/ remmina (Loopback :0)" as rdp_client
   artifact "Offline .easyssh\nEncrypted Backup" as offline_file
 }
 
-package "Android Native Client (in.pranavakshit.easyssh v1.1.1 / vc=3)" {
-  component "Compose App (Kotlin, R8 Release)\nAuto-Sync, 30d Recycle Bin, SSHJ 5s Keepalive,\nSSHJ Local Forward (:0 -> :3389 for rdp://),\nMonitor (Net/Ports/Journal) & Containers w/ Overlays,\nL->R Shimmer Skeletons, Reconnecting (Xs) / Disconnected,\nBack->Hosts 4-Option Exit, Canvas Terminal, SFTP, ZXing QR" as android_app
+package "Android Adaptive Universal Client (in.pranavakshit.easyssh v2.0.0 / vc=4)" {
+  component "Compose App (Kotlin, R8 Release)\nPhone/Tablet/TV (KD-65X7500F Overscan)/DeX/ChromeOS,\nUniversal D-Pad+Mouse Focus Rings (#58A6FF),\nPure-Kotlin RfbClient (VNC) + FreeRdpBridge Adapter,\nRemoteDesktopChrome (SAF Folder, Opt-In Mic, PiP, Clip),\nAppLockScreen (BiometricPrompt + Credential Manager),\nLegalUpdateDialog, 8-Swatch Tags, 180d Archive, Auto-Sync" as android_app
   database "Android Keystore\nAES-256-GCM (creds, keys,\nsync secret, RT & 2FA trust)" as keystore
   component "KeepAliveService\n(Foreground Notification)" as keepalive
-  component "EasySshCarAppService\n(androidx.car.app Read-Only)" as auto_svc
-  component "External RDP App\n(rdp:// Handoff)" as rdp_ext
+  component "EasySshCarAppService\n(Read-Only Monitor &\nContainers Tabs Only)" as auto_svc
+  component "Optional External App\n(rdp:// / vnc:// Handoff)" as rdp_ext
 }
 
 cloud "Cloudflare (Proxied TLS)" as cf
 
 node "Oracle VM — /opt/easyssh (aarch64)" {
-  component "Nginx Reverse Proxy\nCertbot TLS, Real-IP, Single Headers,\nStrict CSP (script-src 'self'), WS no-log" as nginx_edge
-  component "easyssh-server (Rust axum v1.1.1)\nStrict Tauri/Origin CORS + OPTIONS 204,\nenv!(CARGO_PKG_VERSION), Non-root UID 10001,\nread_only, 127.0.0.1:8088" as server_axum
+  component "Nginx Reverse Proxy\nCertbot TLS, Real-IP, Single Headers, Strict CSP:\napi.pranavakshit.in/easyssh/ (X-Forwarded-Prefix)\n+ Legacy easyssh.pranavakshit.in" as nginx_edge
+  component "GPS Cam Portal\n(api.pranavakshit.in / -> :5000\nUntouched)" as gps_portal
+  component "easyssh-server (Rust axum v2.0.0)\nPure-Rust WebAuthn (ES256/Ed25519),\nCORS + OPTIONS 204, Non-root UID 10001,\nread_only, 127.0.0.1:8088, retention CLI" as server_axum
   component "Relay (/ws/ssh + /v1/relay/diagnose)\nrussh (5s x 2 keepalive) + russh-sftp (8 MB cap)\nSSRF-guarded public IP" as ws_relay
   artifact "Static Web UI\n(easyssh-ui/dist + theme-init.js)" as static_ui
-  artifact "Legal & Deletion HTML\n/privacy /eula /tnc /account/delete" as legal_pages
-  component "Sync / Auth / 2FA API\n/v1/* (Dual-Mode, TOTP + 30d Trust,\n30d Scheduled Account Deletion,\nCancel Deletion & Hourly Purge)" as api_sync
-  database "SQLite WAL\n/opt/easyssh/data/easyssh.db\n(users, 30d deletion, trusted_2fa_devices)" as sqlite_wal
+  artifact "Legal, AssetLinks & Deletion\n/privacy /eula /tnc /account/delete\n/v1/legal/meta /.well-known/assetlinks.json" as legal_pages
+  component "Sync / Auth / 2FA / Retention API\n/v1/* (180d Deletion, Configurable 30-365d Inactivity,\nBidirectional Approval, 5/30m Rate Limit,\nUnrestricted OWNER_EMAIL, Passkeys)" as api_sync
+  database "SQLite WAL\n/opt/easyssh/data/easyssh.db\n(users, passkeys, retention_requests,\ninactivity_warnings, trusted_2fa_devices)" as sqlite_wal
   database "Isolated KMS Key\n/opt/easyssh/secrets (chmod 400)" as kms_key
   component "Daily Cron (03:00 UTC)\nbackup-sqlite.sh (online backup)" as backup_cron
   database "DB Backups (14-day)\n/opt/easyssh/backups/*.db.gz (0600)" as backup_dir
-  component "docker-mailserver (15.1.0)\nmail.pranavakshit.in:465\n(noreply + support alias)" as mailserver
+  component "docker-mailserver (15.1.0)\nmail.pranavakshit.in:465\n(resets, warnings, retention alerts)" as mailserver
 }
 
 node "Target Infrastructure" {
-  component "Target SSH/SFTP/Docker/\nSystemd/XRDP Servers" as target_ssh
+  component "Target SSH/SFTP/Docker/Systemd\nLinux/BSD XRDP (:3389, dbus-run-session, ssl-cert)\nWindows RDP | macOS & Android VNC (:5900)" as target_ssh
 }
 
 package "Legacy Reference Stack (Intact Fallback)" {
@@ -59,40 +61,43 @@ package "Legacy Reference Stack (Intact Fallback)" {
   component "Grafana" as grafana
 }
 
-user_win -[#2F81F7]-> ui_shared : Interacts (Desktop)
+user_win -[#2F81F7]-> ui_shared : Interacts (Windows)
+user_linux -[#38C6F4]-> ui_shared : Interacts (Linux / Crostini)
 ui_shared -[#F0883E]-> web_idb : Encrypted offline/sync cache (Web)
-ui_shared -[#9A6700]-> desktop_tauri : Tauri IPC (incl. vault_*)
+ui_shared -[#9A6700]-> desktop_tauri : Tauri IPC (rd_*, vnc_*, app_lock_*, vault_*)
 desktop_tauri -[#D29922]-> core_lib : Reuses crate
-desktop_tauri -[#F85149]-> dpapi : Encrypts creds/keys
-desktop_tauri -[#39C5CF]-> target_ssh : Direct TCP SSH/SFTP/Ops
-desktop_tauri -[#FF7B72]-> mstsc : Ephemeral :0 -> :3389
-desktop_tauri -[#56D364]-> api_sync : Optional HTTPS Sync
+desktop_tauri -[#F85149]-> dpapi : Encrypts creds/keys/tokens
+desktop_tauri -[#39C5CF]-> target_ssh : Direct TCP SSH/SFTP/Ops/Cross-OS RD
+desktop_tauri -[#FF7B72]-> rdp_client : Loopback :0 -> :3389 (RDP)
+desktop_tauri -[#24C2B2]-> ui_shared : Loopback WS vnc_bridge -> noVNC (:5900)
+desktop_tauri -[#56D364]-> api_sync : Optional HTTPS Sync / Passkeys
 desktop_tauri -[#E0AF68]-> offline_file : Export/Import (.easyssh)
 
-user_web -[#3FB950]-> cf : HTTPS / WSS
+user_web -[#3FB950]-> cf : HTTPS / WSS (5m idle auto-logout)
 cf -[#D2A8FF]-> nginx_edge : CF-Connecting-IP + TLS
-ui_shared -[#CF222E]-> nginx_edge : Web /v1/* + /ws/ssh
-nginx_edge -[#56D4DD]-> server_axum : Loopback proxy
+ui_shared -[#CF222E]-> nginx_edge : api.pranavakshit.in/easyssh + /ws/ssh
+nginx_edge -[#A6268A]-> gps_portal : Preserved root proxy (/)
+nginx_edge -[#56D4DD]-> server_axum : Loopback proxy (/easyssh/ + legacy)
 server_axum -[#FFA657]-> core_lib : Reuses crate
 server_axum -[#0969DA]-> static_ui : Serves /
-server_axum -[#1A7F37]-> legal_pages : Serves legal routes
-server_axum -[#7EE787]-> sqlite_wal : Users/Vault/10 Snapshots
+server_axum -[#1A7F37]-> legal_pages : Serves legal & assetlinks
+server_axum -[#7EE787]-> sqlite_wal : Users/Vault/Passkeys/Retention
 server_axum -[#FF9BCE]-> kms_key : Easy Recovery DEK wrap
 server_axum -[#64B5F6]-> ws_relay : Upgrades /ws/ssh & diagnose
 ws_relay -[#8B949E]-> target_ssh : Zero-log SSRF-guarded SSH/SFTP
-api_sync -[#FF8A65]-> mailserver : SMTPS :465 reset links (lettre)
+api_sync -[#FF8A65]-> mailserver : SMTPS :465 resets & alerts (lettre)
 backup_cron -[#4DB6AC]-> sqlite_wal : Atomic .backup() (RO)
 backup_cron -[#BA68C8]-> backup_dir : Gzipped snapshot (no KMS)
 
-user_android -[#A371F7]-> android_app : Interacts (Mobile)
-android_app -[#BC8CFF]-> keystore : Encrypts creds/keys
-android_app -[#E3B341]-> keepalive : Keeps session alive
-android_app -[#58A6FF]-> target_ssh : Direct TCP SSHJ/SFTP/Ops
-android_app -[#F78166]-> rdp_ext : rdp:// Intent
-android_app -[#79C0FF]-> api_sync : Optional HTTPS Sync
+user_android -[#A371F7]-> android_app : Touch / D-Pad / Remote / Mouse
+android_app -[#BC8CFF]-> keystore : Encrypts creds/keys/tokens
+android_app -[#E3B341]-> keepalive : Keeps sessions alive
+android_app -[#58A6FF]-> target_ssh : Direct TCP SSHJ/SFTP/Ops/VNC/RDP
+android_app -[#F78166]-> rdp_ext : Optional rdp:// / vnc:// Intent
+android_app -[#79C0FF]-> api_sync : Optional HTTPS Sync / Passkeys
 android_app -[#C5E1A5]-> offline_file : SAF .easyssh Backup
-android_app -[#FF6E40]-> auto_svc : SessionHub stats
-auto_svc -[#00BFA5]-> car_unit : Read-only templates
+android_app -[#FF6E40]-> auto_svc : SessionHub stats + lock state
+auto_svc -[#00BFA5]-> car_unit : Monitor & Containers tabs only
 
 legacy_wpf -[#8250DF]-> target_ssh : Fallback WPF SSH
 legacy_wasm -[#1B7C83]-> legacy_proxy : WebSocket (legacy)
